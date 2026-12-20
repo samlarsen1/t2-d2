@@ -326,7 +326,7 @@ t2-d2 is deployed with t2-hq's `bin/t2-deploy`, which checks out a release tag i
 
 ```bash
 # From the t2-hq checkout
-bin/t2-deploy release t2-d2 v0.2.0   # tag a clean, tested main and push the tag
+bin/t2-deploy release t2-d2 v0.3.0   # tag a clean, tested main and push the tag
 bin/t2-deploy deploy t2-d2           # deploy the newest tag
 bin/t2-deploy status
 ```
