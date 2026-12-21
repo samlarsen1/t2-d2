@@ -141,6 +141,8 @@ class HistoricalOrder(BaseModel):
     ticker: str
     type: OrderType
     status: OrderStatus
+    side: str | None = None  # BUY or SELL
+    initiated_from: str | None = Field(None, alias="initiatedFrom")  # e.g. API, WEB, IOS
     quantity: Decimal | None = None
     filled_quantity: Decimal | None = Field(None, alias="filledQuantity")
     limit_price: Decimal | None = Field(None, alias="limitPrice")

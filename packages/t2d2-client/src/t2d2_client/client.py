@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import base64
 import logging
+from datetime import datetime, timedelta
+from decimal import Decimal
 from types import TracebackType
 from typing import Any
 
@@ -44,7 +46,24 @@ class _RateLimitedError(Exception):
     """Internal signal used by tenacity to trigger retry on HTTP 429."""
 
 
+def placement_may_have_reached(error: Exception) -> bool:
+    """Whether an order may exist at Trading212 although placing it raised ``error``."""
+    if isinstance(error, httpx.ConnectError | httpx.ConnectTimeout):
+        return False  # never connected, so nothing was sent
+    if isinstance(error, httpx.TimeoutException | httpx.NetworkError | httpx.RemoteProtocolError):
+        return True  # the request may have been sent before the answer was lost
+    if isinstance(error, Trading212Error):
+        return error.status_code == 408 or error.status_code >= 500
+    return False
+
+
 _RETRYABLE = (httpx.TimeoutException, httpx.NetworkError, _RateLimitedError)
+_BACKOFF = wait_exponential(multiplier=2, min=2, max=60) + wait_random(0, 2)
+
+# How far before the placement attempt an order may be stamped and still be ours (clock skew)
+_CLOCK_SKEW = timedelta(minutes=2)
+# Shares are sent to four decimals; anything closer than this is the same quantity
+_QUANTITY_TOLERANCE = Decimal("0.00005")
 
 
 class Trading212Client:
@@ -83,11 +102,29 @@ class Trading212Client:
 
     @retry(
         retry=retry_if_exception_type(_RETRYABLE),
-        wait=wait_exponential(multiplier=2, min=2, max=60) + wait_random(0, 2),
+        wait=_BACKOFF,
         stop=stop_after_attempt(4),
         reraise=False,
     )
     async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+        return await self._send(method, path, **kwargs)
+
+    @retry(
+        retry=retry_if_exception_type(_RateLimitedError),
+        wait=_BACKOFF,
+        stop=stop_after_attempt(4),
+        reraise=True,
+    )
+    async def _place(self, path: str, payload: dict[str, Any]) -> Any:
+        """POST an order. Placing is not idempotent, so only a 429 is retried.
+
+        A 429 means Trading212 refused the request, so nothing was placed. After a timeout or a
+        dropped connection the order may exist, and sending it again could buy twice: those
+        errors reach the caller, which can look for the order with ``find_order``.
+        """
+        return await self._send("POST", path, json=payload)
+
+    async def _send(self, method: str, path: str, **kwargs: Any) -> Any:
         response = await self._client.request(method, path, **kwargs)
         if response.status_code == 429:
             retry_after = response.headers.get("Retry-After")
@@ -142,7 +179,7 @@ class Trading212Client:
             "quantity": quantity,
         }
         logger.info("Placing MARKET order: %s x%.4f", ticker, quantity)
-        data = await self._request("POST", "/api/v0/equity/orders/market", json=payload)
+        data = await self._place("/api/v0/equity/orders/market", payload)
         return Order.model_validate(data)
 
     async def place_limit_order(
@@ -162,7 +199,7 @@ class Trading212Client:
         logger.info(
             "Placing LIMIT order: %s x%.4f @ %.4f", ticker, quantity, limit_price
         )
-        data = await self._request("POST", "/api/v0/equity/orders/limit", json=payload)
+        data = await self._place("/api/v0/equity/orders/limit", payload)
         return Order.model_validate(data)
 
     async def place_value_order(
@@ -205,6 +242,56 @@ class Trading212Client:
     async def get_all_orders(self) -> list[Order]:
         data = await self._request("GET", "/api/v0/equity/orders")
         return [Order.model_validate(o) for o in data]
+
+    async def find_order(
+        self,
+        ticker: str,
+        quantity: float,
+        limit_price: float | None,
+        since: datetime,
+    ) -> int | None:
+        """Find a buy order we sent but got no answer for; its Trading212 id, or None.
+
+        Looks at open orders, then at the ticker's latest history (an order that filled at once
+        is no longer open). An order matches when it is an API buy of the same ticker, quantity
+        and limit price, created no earlier than ``since`` less a little clock skew.
+        """
+        earliest = since - _CLOCK_SKEW
+        wanted_quantity = Decimal(str(quantity))
+        wanted_limit = None if limit_price is None else Decimal(str(limit_price))
+
+        def matches(
+            order_ticker: str,
+            side: str | None,
+            origin: str | None,
+            order_quantity: Decimal | None,
+            order_limit: Decimal | None,
+            created: datetime | None,
+        ) -> bool:
+            return (
+                order_ticker == ticker
+                and side in (None, "BUY")
+                and origin in (None, "API")
+                and order_quantity is not None
+                and abs(order_quantity - wanted_quantity) < _QUANTITY_TOLERANCE
+                and order_limit == wanted_limit
+                and created is not None
+                and created >= earliest
+            )
+
+        for order in await self.get_all_orders():
+            if order.id is not None and matches(
+                order.ticker, order.side, order.initiated_from, order.quantity,
+                order.limit_price, order.creation_time,
+            ):
+                return order.id
+        for past in await self.get_order_history(ticker=ticker, limit=20):
+            if matches(
+                past.ticker, past.side, past.initiated_from, past.quantity, past.limit_price,
+                past.creation_time,
+            ):
+                return past.id
+        return None
 
     # -------------------------------------------------------------------------
     # Historical data

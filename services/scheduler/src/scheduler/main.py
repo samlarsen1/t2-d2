@@ -33,6 +33,7 @@ import structlog
 import yaml
 from dotenv import load_dotenv
 from t2d2_algo import AlgoEngine, RunResult, TradeExecutor, load_strategy_configs
+from t2d2_algo.engine import Placement
 from t2d2_algo.strategies.base import StrategyConfig, TradeDecision
 from t2d2_client import Trading212Client
 from t2d2_client.models import HistoricalOrder, Order, OrderStatus, OrderType
@@ -592,6 +593,11 @@ async def _trade(
                 continue
 
             success = await executor.execute(decision)
+            if decision.placement == Placement.UNKNOWN:
+                result.errors.append(
+                    f"{decision.ticker}: order may have been placed but Trading212 gave no "
+                    f"answer and no matching order was found (ref {decision.client_ref})"
+                )
             if success:
                 result.executed_trades.append(decision)
                 available_cash -= decision.trade_value_gbp
@@ -600,6 +606,8 @@ async def _trade(
                     "trade_executed",
                     ticker=decision.ticker,
                     order_id=decision.order_id,
+                    client_ref=decision.client_ref,
+                    placement=decision.placement,
                     strategy=decision.strategy,
                     action="BUY",
                     value_gbp=round(decision.trade_value_gbp, 2),
@@ -685,6 +693,9 @@ def _decision(d: TradeDecision) -> dict[str, Any]:
         "weekly_change_pct": round(d.weekly_change_pct, 2),
         "rsi": round(d.rsi, 2),
         "order_id": d.order_id,
+        "client_ref": d.client_ref,
+        "placed_at": d.placed_at,
+        "placement": d.placement,
     }
 
 
