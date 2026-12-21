@@ -11,6 +11,7 @@ import pytest
 from t2d2_client import Trading212Client
 from t2d2_client.client import Trading212Error
 from t2d2_client.models import TimeValidity
+from tenacity import wait_none
 
 ACCOUNT_SUMMARY = {
     "id": 12345678,
@@ -198,3 +199,92 @@ async def test_cancel_order_not_found_raises_trading212_error() -> None:
             await client.cancel_order(1)
 
     assert exc_info.value.status_code == 404
+
+
+def _order(**fields: object) -> dict[str, object]:
+    return {
+        "id": 7,
+        "ticker": "AAPL_US_EQ",
+        "type": "LIMIT",
+        "side": "BUY",
+        "initiatedFrom": "API",
+        "status": "NEW",
+        "quantity": 0.5,
+        "limitPrice": 190.5,
+        "createdAt": "2026-12-21T15:00:05Z",
+        **fields,
+    }
+
+
+SENT_AT = datetime(2026, 12, 21, 15, 0, 0, tzinfo=UTC)
+
+
+async def test_order_placement_is_not_retried_after_a_timeout() -> None:
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        raise httpx.ReadTimeout("slow", request=request)
+
+    async with make_client(handler) as client:
+        with pytest.raises(httpx.ReadTimeout):
+            await client.place_limit_order("AAPL_US_EQ", 0.5, 190.5)
+
+    assert len(calls) == 1  # a second POST could buy twice
+
+
+async def test_order_placement_is_retried_after_429(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Trading212Client._place.retry, "wait", wait_none())  # type: ignore[attr-defined]
+    responses = [httpx.Response(429), httpx.Response(200, json=_order())]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return responses.pop(0)
+
+    async with make_client(handler) as client:
+        order = await client.place_limit_order("AAPL_US_EQ", 0.5, 190.5)
+
+    assert order.id == 7 and responses == []
+
+
+def _lookup(open_orders: list[dict[str, object]], history: list[dict[str, object]]):  # type: ignore[no-untyped-def]
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v0/equity/orders":
+            return httpx.Response(200, json=open_orders)
+        assert request.url.path == "/api/v0/equity/history/orders"
+        assert request.url.params["ticker"] == "AAPL_US_EQ"
+        items = [{"order": o, "fill": None} for o in history]
+        return httpx.Response(200, json={"items": items, "nextPagePath": None})
+
+    return handler
+
+
+async def test_find_order_among_open_orders() -> None:
+    async with make_client(_lookup([_order(ticker="MSFT_US_EQ", id=1), _order()], [])) as client:
+        assert await client.find_order("AAPL_US_EQ", 0.5, 190.5, SENT_AT) == 7
+
+
+async def test_find_order_in_history_when_already_filled() -> None:
+    async with make_client(_lookup([], [_order(id=9, status="FILLED")])) as client:
+        assert await client.find_order("AAPL_US_EQ", 0.5, 190.5, SENT_AT) == 9
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"quantity": 0.6},
+        {"limitPrice": 191.0},
+        {"side": "SELL"},
+        {"initiatedFrom": "WEB"},
+        {"createdAt": "2026-12-21T14:50:00Z"},  # before the attempt
+    ],
+)
+async def test_find_order_ignores_orders_that_are_not_ours(other: dict[str, object]) -> None:
+    async with make_client(_lookup([_order(**other)], [_order(**other)])) as client:
+        assert await client.find_order("AAPL_US_EQ", 0.5, 190.5, SENT_AT) is None
+
+
+async def test_find_market_order_has_no_limit_price() -> None:
+    market = _order(type="MARKET", limitPrice=None)
+    async with make_client(_lookup([market], [])) as client:
+        assert await client.find_order("AAPL_US_EQ", 0.5, None, SENT_AT) == 7
+        assert await client.find_order("AAPL_US_EQ", 0.5, 190.5, SENT_AT) is None

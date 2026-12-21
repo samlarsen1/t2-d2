@@ -133,7 +133,7 @@ T2-D2 follows the T2 droid contract (t2-hq `CONTRACT.md`):
 
 - **Run report.** Every run writes a JSON report to `var/runs/<UTC timestamp>-<command>.json`
   (or `$T2_RUNS_DIR`). It records the version, command, start and end time, dry-run flag, status,
-  exit code, a one-line summary and errors. Its `result` holds the session, the cash available, every decision with its reason, and the trades placed or simulated; each placed trade carries Trading212's `order_id` (`null` in a dry run), so the trade ledger in t2-hq can match it to Trading212's order history. A session with errors is `failed`; a crash is recorded as `failed` before its traceback goes to the log. `--report PATH` writes it somewhere else.
+  exit code, a one-line summary and errors. Its `result` holds the session, the cash available, every decision with its reason, and the trades placed or simulated; each order attempt carries Trading212's `order_id` (`null` in a dry run), so the trade ledger (t2-r2) can match it to Trading212's order history. It also carries `client_ref`, a uuid for the attempt that appears in every log line about it (Trading212 takes no client reference, so it stays local), `placed_at`, and `placement`: `placed`, `recovered`, `unknown`, `failed` or `dry_run`. Order placement is never retried after a timeout or dropped connection, because Trading212's order endpoints aren't idempotent and a resend could buy twice. Instead t2-d2 looks for the order among open orders and the ticker's recent history; if it finds it the id is recorded as `recovered`, and if not the placement is `unknown` and the run fails so you can check Trading212. A session with errors is `failed`; a crash is recorded as `failed` before its traceback goes to the log. `--report PATH` writes it somewhere else.
 - **Exit codes:** `0` success, `1` the run failed, `2` configuration or usage error, `3` skipped
   (a blackout date, a disabled session, or a lock is held).
 - **One run at a time.** A second run while one is in progress exits `3` at once.
@@ -326,7 +326,7 @@ t2-d2 is deployed with t2-hq's `bin/t2-deploy`, which checks out a release tag i
 
 ```bash
 # From the t2-hq checkout
-bin/t2-deploy release t2-d2 v0.3.0   # tag a clean, tested main and push the tag
+bin/t2-deploy release t2-d2 v0.4.0   # tag a clean, tested main and push the tag
 bin/t2-deploy deploy t2-d2           # deploy the newest tag
 bin/t2-deploy status
 ```

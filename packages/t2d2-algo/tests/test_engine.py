@@ -6,9 +6,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
-from t2d2_algo.engine import AlgoEngine, TradeExecutor, load_strategy_configs
+from t2d2_algo.engine import AlgoEngine, Placement, TradeExecutor, load_strategy_configs
 from t2d2_algo.strategies.base import StrategyConfig, TradeDecision
+from t2d2_client.client import Trading212Error
 from t2d2_client.models import Order, OrderType, TimeValidity
 from t2d2_market_data.analysis import TrendSignal
 
@@ -713,4 +715,98 @@ async def test_failed_order_records_no_order_id() -> None:
     executor = TradeExecutor(client=_Failing(), dry_run=False)  # type: ignore[arg-type]
 
     assert not await executor.execute(decision)
+    assert decision.order_id is None
+
+
+class _NoAnswer(_FakeClient):
+    """Placing raises ``error``; ``find_order`` answers ``found``."""
+
+    def __init__(self, error: Exception, found: int | None = None) -> None:
+        super().__init__()
+        self.error = error
+        self.found = found
+        self.lookups: list[dict[str, Any]] = []
+
+    def _order(self, kind: str, kwargs: dict[str, Any]) -> Order:
+        self.calls.append((kind, kwargs))
+        raise self.error
+
+    async def find_order(self, **kwargs: Any) -> int | None:
+        self.lookups.append(kwargs)
+        return self.found
+
+
+async def test_placed_order_records_ref_time_and_outcome() -> None:
+    decision = _buy(fx_rate=1.0, latest_price=100.0, order_type="limit")
+    executor = TradeExecutor(client=_FakeClient(), dry_run=False)  # type: ignore[arg-type]
+
+    assert await executor.execute(decision)
+    assert decision.placement == Placement.PLACED
+    assert decision.order_id == 1001
+    assert decision.client_ref is not None and len(decision.client_ref) == 32
+    assert decision.placed_at is not None and decision.placed_at.endswith("+00:00")
+
+
+async def test_each_attempt_gets_its_own_ref() -> None:
+    executor = TradeExecutor(client=_FakeClient(), dry_run=False)  # type: ignore[arg-type]
+    first = _buy(fx_rate=1.0, latest_price=100.0)
+    second = _buy(fx_rate=1.0, latest_price=100.0)
+    await executor.execute(first)
+    await executor.execute(second)
+    assert first.client_ref != second.client_ref
+
+
+async def test_dry_run_has_a_ref_but_no_order() -> None:
+    decision = _buy(fx_rate=1.0, latest_price=100.0)
+    executor = TradeExecutor(client=_FakeClient(), dry_run=True)  # type: ignore[arg-type]
+
+    assert await executor.execute(decision)
+    assert decision.placement == Placement.DRY_RUN
+    assert decision.client_ref is not None
+    assert decision.placed_at is None
+
+
+async def test_refused_order_is_failed_and_not_looked_for() -> None:
+    client = _NoAnswer(Trading212Error(400, "InsufficientFunds"))
+    decision = _buy(fx_rate=1.0, latest_price=100.0)
+
+    assert not await TradeExecutor(client=client, dry_run=False).execute(decision)  # type: ignore[arg-type]
+    assert decision.placement == Placement.FAILED
+    assert client.lookups == []
+
+
+async def test_connect_error_is_failed() -> None:
+    client = _NoAnswer(httpx.ConnectError("refused"))
+    decision = _buy(fx_rate=1.0, latest_price=100.0)
+
+    assert not await TradeExecutor(client=client, dry_run=False).execute(decision)  # type: ignore[arg-type]
+    assert decision.placement == Placement.FAILED
+
+
+async def test_lost_response_recovers_the_order_id() -> None:
+    client = _NoAnswer(httpx.ReadTimeout("slow"), found=4242)
+    decision = _buy(fx_rate=1.0, latest_price=100.0, order_type="limit")
+    decision.t212_ticker = "TEST_US_EQ"
+
+    assert await TradeExecutor(client=client, dry_run=False).execute(decision)  # type: ignore[arg-type]
+    assert decision.placement == Placement.RECOVERED
+    assert decision.order_id == 4242
+    assert len(client.calls) == 1  # never sent twice
+    [lookup] = client.lookups
+    assert lookup["ticker"] == "TEST_US_EQ"
+    assert lookup["quantity"] == decision.quantity
+    assert lookup["limit_price"] == decision.limit_price
+
+
+@pytest.mark.parametrize(
+    "error", [httpx.ReadTimeout("slow"), httpx.RemoteProtocolError("dropped"),
+              Trading212Error(503, "unavailable"), Trading212Error(408, "timeout")]
+)
+async def test_lost_response_without_a_match_is_unknown(error: Exception) -> None:
+    client = _NoAnswer(error, found=None)
+    decision = _buy(fx_rate=1.0, latest_price=100.0)
+
+    # Counted as spent: the order may exist
+    assert await TradeExecutor(client=client, dry_run=False).execute(decision)  # type: ignore[arg-type]
+    assert decision.placement == Placement.UNKNOWN
     assert decision.order_id is None

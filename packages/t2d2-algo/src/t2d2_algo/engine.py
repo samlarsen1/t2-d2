@@ -7,12 +7,15 @@ then executes orders via the Trading212 client.
 from __future__ import annotations
 
 import logging
+import uuid
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 
 import yaml
 from t2d2_client import Position, Trading212Client
+from t2d2_client.client import placement_may_have_reached
 from t2d2_client.models import TimeValidity
 from t2d2_market_data.analysis import TrendSignal
 
@@ -398,6 +401,16 @@ class AlgoEngine:
         return available_cash - decision.trade_value_gbp >= self.config.min_cash_reserve_gbp
 
 
+class Placement:
+    """What happened to an order the executor tried to place."""
+
+    PLACED = "placed"  # Trading212 accepted it and returned its id
+    RECOVERED = "recovered"  # the response was lost, but the order was found afterwards
+    UNKNOWN = "unknown"  # the response was lost and no order was found: it may exist
+    FAILED = "failed"  # Trading212 refused it
+    DRY_RUN = "dry_run"
+
+
 class TradeExecutor:
     """Executes ranked decisions against the Trading212 API."""
 
@@ -406,12 +419,21 @@ class TradeExecutor:
         self.dry_run = dry_run
 
     async def execute(self, decision: TradeDecision) -> bool:
-        """Place the decision's order; on success, record Trading212's order id on it."""
+        """Place the decision's order, recording its client ref, time, outcome and order id.
+
+        Returns:
+            True if the order was placed, or may have been (so the caller counts the cash as
+            spent); False if Trading212 refused it.
+        """
+        decision.client_ref = uuid.uuid4().hex
         if self.dry_run:
-            logger.info("[DRY RUN] Would execute: %s", decision)
+            decision.placement = Placement.DRY_RUN
+            logger.info("[DRY RUN] Would execute: %s (ref %s)", decision, decision.client_ref)
             return True
 
         t212_ticker = decision.t212_ticker or decision.ticker
+        sent_at = datetime.now(UTC)
+        decision.placed_at = sent_at.isoformat()
 
         try:
             # Limit price is only set for decisions from limit-order strategies
@@ -427,9 +449,48 @@ class TradeExecutor:
                     ticker=t212_ticker,
                     quantity=decision.quantity,
                 )
-            decision.order_id = order.id
-            logger.info("Executed: %s (order %s)", decision, order.id)
-            return True
         except Exception as e:
-            logger.error("Failed to execute %s: %s", decision.ticker, e)
-            return False
+            if not placement_may_have_reached(e):
+                decision.placement = Placement.FAILED
+                logger.error(
+                    "Failed to execute %s (ref %s): %s", decision.ticker, decision.client_ref, e
+                )
+                return False
+            logger.warning(
+                "No answer placing %s (ref %s): %s; looking for the order",
+                decision.ticker, decision.client_ref, type(e).__name__,
+            )
+            await self._recover(decision, t212_ticker, sent_at)
+            return True
+
+        decision.order_id = order.id
+        decision.placement = Placement.PLACED
+        logger.info("Executed: %s (order %s, ref %s)", decision, order.id, decision.client_ref)
+        return True
+
+    async def _recover(self, decision: TradeDecision, t212_ticker: str, sent_at: datetime) -> None:
+        """Look for an order whose placement response was lost, and record what was found."""
+        try:
+            order_id = await self.client.find_order(
+                ticker=t212_ticker,
+                quantity=decision.quantity,
+                limit_price=decision.limit_price,
+                since=sent_at,
+            )
+        except Exception as e:
+            logger.error(
+                "Could not look for order %s (ref %s): %s",
+                decision.ticker, decision.client_ref, type(e).__name__,
+            )
+            order_id = None
+        decision.order_id = order_id
+        decision.placement = Placement.RECOVERED if order_id is not None else Placement.UNKNOWN
+        if order_id is None:
+            logger.error(
+                "Order for %s (ref %s) may have been placed; no matching order found",
+                decision.ticker, decision.client_ref,
+            )
+        else:
+            logger.info(
+                "Found order %s for %s (ref %s)", order_id, decision.ticker, decision.client_ref
+            )

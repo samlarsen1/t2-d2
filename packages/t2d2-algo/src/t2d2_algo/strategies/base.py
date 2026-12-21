@@ -137,6 +137,13 @@ class TradeDecision:
     downtrend_score: float | None = None
     # Trading212 order id, set once the order is placed (None in a dry run or before placing)
     order_id: int | None = None
+    # Our own id for the placement attempt, in the run report and every log line about it.
+    # Trading212 takes no client reference, so this never reaches Trading212.
+    client_ref: str | None = None
+    placed_at: str | None = None  # When the order was sent (UTC, ISO 8601)
+    # What happened: placed, recovered (found after a lost response), unknown (may have been
+    # placed; no id found), failed (refused), dry_run, or None if no order was attempted
+    placement: str | None = None
 
     def __str__(self) -> str:
         label = f"{self.ticker} [{self.strategy}]" if self.strategy else self.ticker
