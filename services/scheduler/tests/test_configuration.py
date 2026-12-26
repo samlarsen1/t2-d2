@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import shutil
+import subprocess
+import sys
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -216,12 +219,12 @@ def test_the_schedule_lists_enabled_sessions_only(
     }
 
 
-def _render(out: Path) -> list[Path]:
+def _render(out: Path, app_dir: Path = APP_DIR) -> list[Path]:
     spec = importlib.util.spec_from_file_location("render", APP_DIR / "deploy/systemd/render.py")
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return list(module.render(out, APP_DIR))
+    return list(module.render(out, app_dir))
 
 
 def test_timers_follow_the_private_folder(
@@ -238,6 +241,48 @@ def test_timers_follow_the_private_folder(
         "t2d2-weekly_check.timer",
     }
     assert "OnCalendar=Mon..Fri 11:15 Europe/London\n" in written["t2d2-uk_midday.timer"]
+    # The sessions get the same folder as their timers, whatever the app's .env says.
+    assert f'[Service]\nEnvironment="T2_CONFIG_DIR={folder}"\n' in written["t2d2@.service"]
+
+
+def test_without_a_folder_the_service_names_none(
+    app: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    give_own_config(app)
+    monkeypatch.delenv("T2_CONFIG_DIR", raising=False)
+    written = {path.name: path.read_text() for path in _render(tmp_path / "units", app)}
+    assert "T2_CONFIG_DIR" not in written["t2d2@.service"]
+    assert "t2d2-uk_midday.timer" in written
+
+
+def test_making_the_timers_never_loads_the_env_file(app: Path, tmp_path: Path) -> None:
+    """A deploy must not touch ``.env``, so nothing that could load it may even be imported."""
+    folder = tmp_path / "t2-config"
+    edit(folder / "schedules.yaml", "Mon..Fri 12:00 Europe/London", "Mon..Fri 11:15 Europe/London")
+    (app / ".env").write_text(f"T2_CONFIG_DIR={folder}\n")
+    code = (
+        "import runpy, sys\n"
+        "seen = []\n"
+        "sys.addaudithook(lambda event, args: seen.append(str(args[0]))"
+        " if event == 'open' and str(args[0]).endswith('.env') else None)\n"
+        "sys.argv = sys.argv[1:]\n"
+        "try:\n"
+        "    runpy.run_path(sys.argv[0], run_name='__main__')\n"
+        "except SystemExit as exc:\n"
+        "    assert not exc.code, exc.code\n"
+        "assert not seen, seen\n"
+        "assert not {'dotenv', 'scheduler.main'} & set(sys.modules)\n"
+    )
+    script = APP_DIR / "deploy/systemd/render.py"
+    env = {name: value for name, value in os.environ.items() if name != "T2_CONFIG_DIR"}
+    subprocess.run(
+        [sys.executable, "-c", code, str(script), str(tmp_path / "units"), str(app)],
+        check=True,
+        env=env,
+        cwd=app,
+    )
+    timer = (tmp_path / "units" / "t2d2-uk_midday.timer").read_text()
+    assert "12:00" in timer  # from the examples, not the folder that .env names
 
 
 def test_a_broken_schedule_makes_no_timers(

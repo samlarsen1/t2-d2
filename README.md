@@ -343,8 +343,8 @@ bin/t2-deploy deploy t2-d2           # deploy the newest tag
 bin/t2-deploy status
 ```
 
-The units are rendered from the configured `schedules.yaml` by `deploy/systemd/render.py`, which asks
-the app for its schedule (`t2d2 --show-schedule`) so that both use the same configuration: one
+The units are rendered from the configured `schedules.yaml` by `deploy/systemd/render.py`, from
+the folder that `T2_CONFIG_DIR` names in the deploy's environment, or else from `config/`: one
 `t2d2@.service` that runs a session, and one `t2d2-<session>.timer` per enabled session. A session
 missed while the machine was off or asleep is skipped rather than fired late. Deployed runs keep
 the price cache in `var/data`. Whether they place real orders is decided by `DRY_RUN` in the app's
@@ -359,8 +359,9 @@ sudo rm /etc/systemd/system/t2d2-*.timer /etc/systemd/system/t2d2@.service
 sudo systemctl daemon-reload
 ```
 
-The deploy never creates or edits `.env`. The app loads it, as on every run, when the deploy asks for its
-schedule; no value from it is shown. Write `$T2_APPS/t2-d2/.env` from `.env.example`
+The deploy never creates, reads or edits `.env`. If `T2_CONFIG_DIR` is set in the deploy's environment, it
+is also written into the service, where it takes precedence over the one in `.env`, so the timers and the
+sessions they start use the same folder. Write `$T2_APPS/t2-d2/.env` from `.env.example`
 first, or the deploy stops before enabling anything.
 
 ## Environment Variables
