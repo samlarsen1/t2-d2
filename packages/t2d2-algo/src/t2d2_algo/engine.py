@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
+from typing import Any
 
 import yaml
 from t2d2_client import Position, Trading212Client
@@ -90,8 +91,18 @@ def load_strategy_configs(config_dir: Path) -> dict[str, StrategyConfig]:
     """
     strategy_path = config_dir / "strategy.yaml"
     with open(strategy_path) as f:
-        raw = yaml.safe_load(f)
+        return parse_strategy_configs(yaml.safe_load(f))
 
+
+def parse_strategy_configs(raw: dict[str, Any]) -> dict[str, StrategyConfig]:
+    """Turn parsed ``modes``, ``global_limits`` and ``analysis`` settings into configs.
+
+    Args:
+        raw: The three sections.
+
+    Returns:
+        Mapping of mode name to its config, as for ``load_strategy_configs``.
+    """
     global_cfg = raw["global_limits"]
     analysis_cfg = raw["analysis"]
 

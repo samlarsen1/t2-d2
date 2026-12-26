@@ -31,6 +31,11 @@ def test_dry_run_resolution(
     assert args.dry_run is expected
 
 
-def test_invalid_session_rejected() -> None:
+def test_session_names_come_from_the_configuration() -> None:
+    assert parse_args(["--session", "asia_morning"]).session == "asia_morning"
+
+
+@pytest.mark.parametrize("argv", [[], ["--session", "us_morning", "--show-schedule"]])
+def test_one_thing_to_do_is_required(argv: list[str]) -> None:
     with pytest.raises(SystemExit):
-        parse_args(["--session", "asia_morning"])
+        parse_args(argv)

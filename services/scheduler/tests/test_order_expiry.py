@@ -8,6 +8,7 @@ from types import SimpleNamespace, TracebackType
 from typing import Any
 
 import pytest
+from config_for_tests import make_config, use
 from scheduler import main
 from scheduler.main import (
     cancel_expired_limit_orders,
@@ -198,6 +199,7 @@ class FakeProvider:
 class FakeNotifier:
     def __init__(self) -> None:
         self.messages: list[str] = []
+        self.config = make_config()
 
     async def send(self, text: str) -> bool:
         self.messages.append(text)
@@ -218,26 +220,18 @@ def notifier(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeNotifier:
     monkeypatch.setattr(main, "YahooFinanceProvider", FakeProvider)
     monkeypatch.setattr(TelegramNotifier, "from_env", classmethod(lambda cls: fake))
     monkeypatch.setattr(main, "is_blackout", lambda *_: False)
-    monkeypatch.setattr(
-        main,
-        "load_schedules_config",
-        lambda: {
-            "sessions": {
-                "eu_morning": {"markets": ["uk"], "enabled": True},
-                # strategy.yaml trade_sessions must name sessions that exist
-                "deep_value_midweek": {
-                    "markets": ["uk"],
-                    "enabled": True,
-                    "strategies": ["deep_value"],
-                },
-            }
-        },
-    )
+    schedules = {
+        "sessions": {
+            "eu_morning": {"markets": ["uk"], "enabled": True},
+            "weekly_check": {"markets": ["uk"], "enabled": True, "strategies": ["deep_value"]},
+        }
+    }
+    fake.config = use(monkeypatch, make_config(schedules=schedules))
     return fake
 
 
 async def test_cycle_notifies_cancelled_orders(notifier: FakeNotifier) -> None:
-    await main.run_trading_cycle("eu_morning", dry_run=False)
+    await main.run_trading_cycle("eu_morning", dry_run=False, config=notifier.config)
 
     assert CYCLE_CLIENTS[0].cancelled == [7]
     assert notifier.messages[0].startswith("T2-D2 cancelled 1 expired order\nAAPL_US_EQ: 1.5")
@@ -245,7 +239,7 @@ async def test_cycle_notifies_cancelled_orders(notifier: FakeNotifier) -> None:
 
 
 async def test_cycle_dry_run_reports_without_cancelling(notifier: FakeNotifier) -> None:
-    await main.run_trading_cycle("eu_morning", dry_run=True)
+    await main.run_trading_cycle("eu_morning", dry_run=True, config=notifier.config)
 
     assert CYCLE_CLIENTS[0].cancelled == []
     assert notifier.messages[0].startswith("[DRY RUN] T2-D2 would cancel 1 expired order")
@@ -257,7 +251,7 @@ async def test_cycle_notifies_cancellations_before_market_data_failure(
     monkeypatch.setattr(FakeProvider, "fetch_error", TimeoutError("timed out"))
 
     with pytest.raises(TimeoutError):
-        await main.run_trading_cycle("eu_morning", dry_run=False)
+        await main.run_trading_cycle("eu_morning", dry_run=False, config=notifier.config)
 
     assert notifier.messages[0].startswith("T2-D2 cancelled 1 expired order")
 
@@ -267,7 +261,7 @@ async def test_cycle_sends_no_cancellation_message_when_nothing_expired(
 ) -> None:
     monkeypatch.setattr(FakeCycleClient, "pending_orders", [])
 
-    await main.run_trading_cycle("eu_morning", dry_run=False)
+    await main.run_trading_cycle("eu_morning", dry_run=False, config=notifier.config)
 
     assert not any("cancel" in message for message in notifier.messages)
 
@@ -283,9 +277,9 @@ class _FixedDate(date):
 @pytest.mark.parametrize(
     ("session", "today", "expected_fetches"),
     [
-        ("deep_value_midweek", date(2026, 11, 18), {380: [("NU", "uk")]}),  # Wednesday
-        ("deep_value_midweek", date(2026, 11, 19), {}),  # Thursday: nothing to evaluate
-        ("eu_morning", date(2026, 11, 18), {331: [("RIO", "uk")]}),  # deep_value not in session
+        ("weekly_check", date(2026, 11, 17), {380: [("NU", "uk")]}),  # Tuesday
+        ("weekly_check", date(2026, 11, 19), {}),  # Thursday: nothing to evaluate
+        ("eu_morning", date(2026, 11, 18), {249: [("RIO", "uk")]}),  # deep_value not in session
     ],
 )
 async def test_cycle_fetches_weekly_tickers_only_in_their_session(
@@ -306,22 +300,13 @@ async def test_cycle_fetches_weekly_tickers_only_in_their_session(
     monkeypatch.setattr(FakeProvider, "fetch_multiple", record_fetch)
     monkeypatch.setattr(_FixedDate, "today_value", today)
     monkeypatch.setattr(main, "date", _FixedDate)
-    monkeypatch.setattr(
-        main,
-        "load_stocks_config",
-        lambda: {
-            "markets": {
-                "uk": {
-                    "tickers": [
-                        {"symbol": "RIO", "t212_ticker": "RIOl_EQ", "strategy": "mild"},
-                        {"symbol": "NU", "t212_ticker": "NU_US_EQ", "strategy": "deep_value"},
-                    ]
-                }
-            }
-        },
-    )
+    tickers = [
+        {"symbol": "RIO", "t212_ticker": "RIOl_EQ", "strategy": "mild"},
+        {"symbol": "NU", "t212_ticker": "NU_US_EQ", "strategy": "deep_value"},
+    ]
+    notifier.config.stocks = {"markets": {"uk": {"tickers": tickers}}}
 
-    await main.run_trading_cycle(session, dry_run=True)
+    await main.run_trading_cycle(session, dry_run=True, config=notifier.config)
 
     assert fetches == expected_fetches
 
@@ -343,7 +328,7 @@ async def test_cycle_prunes_old_price_partitions(
 
     monkeypatch.setattr(main, "YahooFinanceProvider", make_provider)
 
-    await main.run_trading_cycle("eu_morning", dry_run=True)
+    await main.run_trading_cycle("eu_morning", dry_run=True, config=notifier.config)
 
     assert sorted(p.name for p in prices.iterdir()) == [recent, "README.txt"]
     assert created[0].kwargs["price_cache"].root == prices

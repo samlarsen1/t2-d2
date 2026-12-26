@@ -8,13 +8,24 @@ from typing import Any
 
 import httpx
 import pytest
-from t2d2_algo.engine import AlgoEngine, Placement, TradeExecutor, load_strategy_configs
+import yaml
+from t2d2_algo.engine import (
+    AlgoEngine,
+    Placement,
+    TradeExecutor,
+    load_strategy_configs,
+    parse_strategy_configs,
+)
 from t2d2_algo.strategies.base import StrategyConfig, TradeDecision
 from t2d2_client.client import Trading212Error
 from t2d2_client.models import Order, OrderType, TimeValidity
 from t2d2_market_data.analysis import TrendSignal
 
-REPO_ROOT = Path(__file__).parents[3]
+EXAMPLE = Path(__file__).parents[3] / "examples" / "strategy.example.yaml"
+
+
+def example_configs() -> dict[str, StrategyConfig]:
+    return parse_strategy_configs(yaml.safe_load(EXAMPLE.read_text("utf-8"))["buy"])
 
 
 def make_config(**overrides: object) -> StrategyConfig:
@@ -164,7 +175,7 @@ def test_mode_can_opt_out_of_the_sma_gate(
 
 
 def test_deep_value_is_exempt_from_the_sma_gate_in_config() -> None:
-    configs = load_strategy_configs(REPO_ROOT / "config")
+    configs = example_configs()
 
     assert not configs["deep_value"].require_rising_trend_sma
     assert all(c.require_rising_trend_sma for m, c in configs.items() if m != "deep_value")
@@ -261,7 +272,7 @@ def test_decision_records_strategy_mode() -> None:
 
 
 def test_load_strategy_configs_returns_every_mode() -> None:
-    configs = load_strategy_configs(REPO_ROOT / "config")
+    configs = example_configs()
 
     assert set(configs) == {"deep_value", "mild", "moderate", "aggressive"}
     for mode, cfg in configs.items():
@@ -271,17 +282,22 @@ def test_load_strategy_configs_returns_every_mode() -> None:
     assert len({cfg.max_trades_per_run for cfg in configs.values()}) == 1
 
 
-def test_deep_value_config_is_weekly_and_below_mild() -> None:
-    configs = load_strategy_configs(REPO_ROOT / "config")
+def test_a_folder_with_the_three_sections_alone_still_loads(tmp_path: Path) -> None:
+    buy = yaml.safe_load(EXAMPLE.read_text("utf-8"))["buy"]
+    (tmp_path / "strategy.yaml").write_text(yaml.safe_dump(buy))
+    assert load_strategy_configs(tmp_path) == example_configs()
+
+
+def test_long_term_mode_loads_its_own_settings() -> None:
+    configs = example_configs()
     deep, mild = configs["deep_value"], configs["mild"]
 
     assert deep.trigger == "long_term_downtrend"
-    assert deep.trade_weekday == "wednesday"
-    assert deep.trade_sessions == ["deep_value_midweek"]
+    assert deep.trade_weekday == "tuesday"
+    assert deep.trade_sessions == ["weekly_check"]
     assert deep.needs_long_history and not mild.needs_long_history
-    assert deep.max_cash_deploy_pct < mild.max_cash_deploy_pct
-    assert deep.max_position_increase_pct < mild.max_position_increase_pct
-    assert deep.max_portfolio_weight_pct < mild.max_portfolio_weight_pct
+    assert (deep.min_quarter_change_pct, mild.min_quarter_change_pct) == (-25.0, None)
+    assert (deep.max_portfolio_weight_pct, mild.max_portfolio_weight_pct) == (4.0, 5.0)
 
 
 class _FakeClient:
@@ -430,21 +446,21 @@ def test_require_both_without_weekly_threshold_rejected() -> None:
         make_config(require_both_timeframes=True, min_weekly_dip_pct=None)
 
 
-def test_repo_strategy_config_weekly_settings() -> None:
-    configs = load_strategy_configs(REPO_ROOT / "config")
+def test_example_config_weekly_settings() -> None:
+    configs = example_configs()
     for cfg in configs.values():
         if cfg.require_both_timeframes:
             assert cfg.min_weekly_dip_pct is not None
 
 
-def test_repo_strategy_config_loads_trade_floor() -> None:
-    configs = load_strategy_configs(REPO_ROOT / "config")
-    assert {cfg.min_trade_floor_gbp for cfg in configs.values()} == {100.0}
+def test_example_config_loads_trade_floor() -> None:
+    configs = example_configs()
+    assert {cfg.min_trade_floor_gbp for cfg in configs.values()} == {25.0}
 
 
-def test_repo_strategy_config_loads_limit_order_expiry() -> None:
-    configs = load_strategy_configs(REPO_ROOT / "config")
-    assert {cfg.limit_order_expiry_days for cfg in configs.values()} == {7}
+def test_example_config_loads_limit_order_expiry() -> None:
+    configs = example_configs()
+    assert {cfg.limit_order_expiry_days for cfg in configs.values()} == {3}
 
 
 def evaluate_with_floor(

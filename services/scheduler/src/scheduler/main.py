@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import sys
@@ -30,15 +31,16 @@ from pathlib import Path
 from typing import Any
 
 import structlog
-import yaml
 from dotenv import load_dotenv
-from t2d2_algo import AlgoEngine, RunResult, TradeExecutor, load_strategy_configs
+from t2d2_algo import AlgoEngine, RunResult, TradeExecutor
 from t2d2_algo.engine import Placement
 from t2d2_algo.strategies.base import StrategyConfig, TradeDecision
 from t2d2_client import Trading212Client
 from t2d2_client.models import HistoricalOrder, Order, OrderStatus, OrderType
 from t2d2_market_data import PriceCache, TrendAnalyser, YahooFinanceProvider
 
+from scheduler.configuration import ConfigError, Configuration, load_configuration
+from scheduler.t2config import SETTING
 from scheduler.t2contract import Exit, RunReport, Skipped, run_lock, t212_lock
 from scheduler.telegram import (
     TelegramNotifier,
@@ -54,7 +56,6 @@ load_dotenv()
 
 # Root of the repository
 REPO_ROOT = Path(__file__).parents[4]
-CONFIG_DIR = REPO_ROOT / "config"
 DEFAULT_DATA_DIR = REPO_ROOT / "data"
 # Calendar days the provider fetches on top of history_days (see YahooFinanceProvider.fetch)
 FETCH_SLACK_DAYS = 10
@@ -66,10 +67,6 @@ log = structlog.get_logger()
 DROID = "t2-d2"
 
 
-class ConfigError(ValueError):
-    """The configuration or environment is invalid. Exits with ``Exit.CONFIG``."""
-
-
 def setup_logging() -> None:
     log_level = os.getenv("LOG_LEVEL", "INFO").upper()
     structlog.configure(
@@ -79,52 +76,15 @@ def setup_logging() -> None:
     )
 
 
-def load_stocks_config() -> dict[str, Any]:
-    with open(CONFIG_DIR / "stocks.yaml") as f:
-        return yaml.safe_load(f)  # type: ignore[no-any-return]
-
-
-def load_schedules_config() -> dict[str, Any]:
-    with open(CONFIG_DIR / "schedules.yaml") as f:
-        return yaml.safe_load(f)  # type: ignore[no-any-return]
-
-
-def is_blackout(session_cfg: dict[str, Any], markets: list[str]) -> bool:
-    """Return True if today is a blackout date for any of the session's markets."""
-    schedules = load_schedules_config()
-    blackouts = schedules.get("blackout_dates", {})
+def is_blackout(schedules: dict[str, Any], markets: list[str]) -> bool:
+    """Return True if today is a blackout date for any of the markets."""
+    blackouts = schedules.get("blackout_dates") or {}
     today = date.today().isoformat()
     for market in markets:
-        if today in blackouts.get(market, []):
+        if today in (blackouts.get(market) or []):
             log.info("blackout_date", market=market, date=today)
             return True
     return False
-
-
-def validate_stock_strategies(stocks: dict[str, Any], strategies: set[str]) -> None:
-    """Check every traded ticker in stocks.yaml names a known strategy.
-
-    Args:
-        stocks: Parsed stocks.yaml.
-        strategies: Strategy mode names defined in strategy.yaml.
-
-    Raises:
-        ValueError: If any ticker has no ``strategy`` or an unknown one.
-    """
-    problems: list[str] = []
-    for market, market_cfg in stocks.get("markets", {}).items():
-        for ticker_entry in market_cfg.get("tickers", []):
-            strategy = ticker_entry.get("strategy")
-            label = f"{market}/{ticker_entry.get('symbol', '?')}"
-            if strategy is None:
-                problems.append(f"{label}: missing 'strategy'")
-            elif strategy not in strategies:
-                problems.append(f"{label}: unknown strategy {strategy!r}")
-    if problems:
-        raise ConfigError(
-            f"Invalid stocks.yaml (valid strategies: {', '.join(sorted(strategies))}): "
-            + "; ".join(problems)
-        )
 
 
 def get_tickers_for_session(
@@ -139,50 +99,6 @@ def get_tickers_for_session(
             t212_ticker = ticker_entry.get("t212_ticker", symbol)
             result.append((symbol, t212_ticker, market, ticker_entry["strategy"]))
     return result
-
-
-def validate_strategy_sessions(
-    strategy_configs: dict[str, StrategyConfig], sessions: set[str]
-) -> None:
-    """Check every strategy's ``trade_sessions`` names a session in schedules.yaml.
-
-    Args:
-        strategy_configs: Strategy modes from strategy.yaml.
-        sessions: Session names defined in schedules.yaml.
-
-    Raises:
-        ValueError: If any strategy names an unknown session.
-    """
-    problems = [
-        f"{mode}: unknown session {name!r}"
-        for mode, cfg in strategy_configs.items()
-        for name in cfg.trade_sessions or []
-        if name not in sessions
-    ]
-    if problems:
-        raise ConfigError("Invalid strategy.yaml trade_sessions: " + "; ".join(problems))
-
-
-def validate_session_strategies(
-    sessions: dict[str, dict[str, Any]], strategies: set[str]
-) -> None:
-    """Check every session's optional ``strategies`` list names known strategy modes.
-
-    Args:
-        sessions: The ``sessions`` mapping from schedules.yaml.
-        strategies: Strategy mode names defined in strategy.yaml.
-
-    Raises:
-        ValueError: If any session names an unknown strategy.
-    """
-    problems = [
-        f"{session}: unknown strategy {name!r}"
-        for session, session_cfg in sessions.items()
-        for name in session_cfg.get("strategies") or []
-        if name not in strategies
-    ]
-    if problems:
-        raise ConfigError("Invalid schedules.yaml strategies: " + "; ".join(problems))
 
 
 def active_tickers(
@@ -357,7 +273,21 @@ def tickers_with_open_orders(orders: list[Order], t212_to_symbol: dict[str, str]
     }
 
 
-async def run_trading_cycle(session: str, dry_run: bool) -> RunResult:
+async def run_trading_cycle(session: str, dry_run: bool, config: Configuration) -> RunResult:
+    """Run one session.
+
+    Args:
+        session: Session name from schedules.yaml.
+        dry_run: Decide, but place and cancel nothing. Always so for an ``analyse`` session.
+        config: The stocks, schedules and rules to use.
+
+    Raises:
+        ConfigError: If a real run was asked for on example configuration, or the session or the
+            environment is wrong.
+        Skipped: If the session is disabled, today is a blackout date, or a lock is held.
+    """
+    if config.is_example and not dry_run:
+        raise ConfigError("refusing to place real orders on made-up example stocks or rules")
     missing = [name for name in ("T212_API_KEY", "T212_API_SECRET") if not os.getenv(name)]
     if missing:
         raise ConfigError(f"Missing environment variables: {', '.join(missing)}")
@@ -365,10 +295,11 @@ async def run_trading_cycle(session: str, dry_run: bool) -> RunResult:
     api_secret = os.environ["T212_API_SECRET"]
     base_url = os.getenv("T212_BASE_URL", "https://live.trading212.com")
 
-    schedules = load_schedules_config()
+    schedules = config.schedules
     session_cfg = schedules["sessions"].get(session)
     if not session_cfg:
-        raise ConfigError(f"Unknown session: {session}")
+        known = ", ".join(schedules["sessions"])
+        raise ConfigError(f"Unknown session: {session} (schedules.yaml has {known})")
 
     if not session_cfg.get("enabled", True):
         log.info("session_disabled", session=session)
@@ -376,16 +307,14 @@ async def run_trading_cycle(session: str, dry_run: bool) -> RunResult:
 
     markets: list[str] = session_cfg["markets"]
     action: str = session_cfg.get("action", "trade")
+    dry_run = dry_run or action == "analyse"
 
-    if is_blackout(session_cfg, markets):
+    if is_blackout(schedules, markets):
         log.info("skipping_blackout", session=session)
         raise Skipped(f"today is a blackout date for {', '.join(markets)}")
 
-    strategy_configs = load_strategy_configs(CONFIG_DIR)
-    stocks_cfg = load_stocks_config()
-    validate_stock_strategies(stocks_cfg, set(strategy_configs))
-    validate_strategy_sessions(strategy_configs, set(schedules["sessions"]))
-    validate_session_strategies(schedules["sessions"], set(strategy_configs))
+    strategy_configs = config.strategies
+    stocks_cfg = config.stocks
     engines = {mode: AlgoEngine(cfg) for mode, cfg in strategy_configs.items()}
     # Global limits and analysis settings are the same in every mode's config
     shared_config = next(iter(strategy_configs.values()))
@@ -659,18 +588,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         Parsed arguments with ``session`` and ``dry_run``.
     """
     parser = argparse.ArgumentParser(description="T2-D2 Trading Scheduler")
-    parser.add_argument(
-        "--session",
-        required=True,
-        choices=[
-            "eu_morning",
-            "eu_afternoon",
-            "us_morning",
-            "us_afternoon",
-            "deep_value_midweek",
-            "daily_close_wrap",
-        ],
-        help="Trading session to run",
+    what = parser.add_mutually_exclusive_group(required=True)
+    what.add_argument("--session", help="Trading session to run, by its name in schedules.yaml")
+    what.add_argument(
+        "--show-schedule",
+        action="store_true",
+        help="Print the enabled sessions and their times as JSON, and run nothing",
     )
     parser.add_argument(
         "--dry-run",
@@ -724,18 +647,25 @@ def result_data(result: RunResult) -> dict[str, Any]:
 
 def run(args: argparse.Namespace, report: RunReport) -> Exit:
     """Run one session under the droid's run lock, recording the outcome in ``report``."""
+    source: dict[str, Any] = {}
     try:
+        config = load_configuration(os.getenv(SETTING))
+        source["config"] = config.source
+        log.info("configuration", **config.source)
+        for note in config.notes:
+            log.warning("configuration_note", note=note)
         with run_lock(DROID):
-            result = asyncio.run(run_trading_cycle(args.session, args.dry_run))
+            result = asyncio.run(run_trading_cycle(args.session, args.dry_run, config))
     except Skipped as exc:
         log.info("run_skipped", session=args.session, reason=exc.reason)
-        return report.finish(Exit.SKIPPED, exc.reason, {"session": args.session})
+        return report.finish(Exit.SKIPPED, exc.reason, {"session": args.session, **source})
     except ConfigError as exc:
         log.error("config_error", error=str(exc))
-        return report.finish(Exit.CONFIG, "configuration error", errors=[str(exc)])
+        return report.finish(Exit.CONFIG, "configuration error", source, errors=[str(exc)])
 
     print(result.summary())
-    mode = "simulated" if args.dry_run else "placed"
+    report.dry_run = result.dry_run  # an analyse session is always a dry run
+    mode = "simulated" if result.dry_run else "placed"
     summary = (
         f"{args.session}: {len(result.decisions)} decisions, {len(result.executed_trades)} "
         f"trades {mode}, £{result.total_deployed_gbp:.2f} deployed"
@@ -745,15 +675,29 @@ def run(args: argparse.Namespace, report: RunReport) -> Exit:
     return report.finish(
         Exit.FAILED if result.errors else Exit.OK,
         summary,
-        result_data(result),
+        {**result_data(result), **source},
         errors=result.errors,
     )
 
 
+def show_schedule() -> int:
+    """Print the enabled sessions and their times, for the timers. Reads no account."""
+    try:
+        config = load_configuration(os.getenv(SETTING))
+    except ConfigError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return int(Exit.CONFIG)
+    sessions = config.schedules["sessions"].items()
+    print(json.dumps({name: s["schedule"] for name, s in sessions if s.get("enabled", True)}))
+    return int(Exit.OK)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run one session, write its run report, and return the process exit code."""
-    setup_logging()
     args = parse_args(argv)
+    if args.show_schedule:
+        return show_schedule()
+    setup_logging()
     log.info("t2d2_starting", session=args.session, dry_run=args.dry_run)
 
     report = RunReport(
