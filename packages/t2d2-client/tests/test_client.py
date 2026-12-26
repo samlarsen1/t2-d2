@@ -201,6 +201,35 @@ async def test_cancel_order_not_found_raises_trading212_error() -> None:
     assert exc_info.value.status_code == 404
 
 
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(httpx.Response(200), id="empty"),
+        pytest.param(httpx.Response(204), id="no-content"),
+        pytest.param(httpx.Response(200, json={}), id="json"),
+        pytest.param(httpx.Response(200, text="OK"), id="not-json"),
+    ],
+)
+async def test_cancel_order_accepts_any_successful_response(response: httpx.Response) -> None:
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return response
+
+    async with make_client(handler) as client:
+        await client.cancel_order(1)
+
+    assert [(c.method, c.url.path) for c in calls] == [("DELETE", "/api/v0/equity/orders/1")]
+
+
+@pytest.mark.parametrize("body", ["", "OK"])
+async def test_request_for_data_still_fails_without_json(body: str) -> None:
+    async with make_client(lambda request: httpx.Response(200, text=body)) as client:
+        with pytest.raises(json.JSONDecodeError):
+            await client.get_positions()
+
+
 def _order(**fields: object) -> dict[str, object]:
     return {
         "id": 7,

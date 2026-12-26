@@ -124,7 +124,10 @@ class Trading212Client:
         """
         return await self._send("POST", path, json=payload)
 
-    async def _send(self, method: str, path: str, **kwargs: Any) -> Any:
+    async def _send(
+        self, method: str, path: str, *, expect_body: bool = True, **kwargs: Any
+    ) -> Any:
+        """Send one request and return its JSON, or None if no body is expected."""
         response = await self._client.request(method, path, **kwargs)
         if response.status_code == 429:
             retry_after = response.headers.get("Retry-After")
@@ -137,7 +140,7 @@ class Trading212Client:
             except Exception:
                 detail = response.text
             raise Trading212Error(response.status_code, str(detail))
-        if response.status_code == 204:
+        if not expect_body or response.status_code == 204:
             return None
         return response.json()
 
@@ -232,7 +235,8 @@ class Trading212Client:
         return await self.place_market_order(ticker, quantity)
 
     async def cancel_order(self, order_id: int) -> None:
-        await self._request("DELETE", f"/api/v0/equity/orders/{order_id}")
+        """Cancel an open order. Any successful status counts: the body may be empty."""
+        await self._request("DELETE", f"/api/v0/equity/orders/{order_id}", expect_body=False)
         logger.info("Cancelled order %d", order_id)
 
     async def get_order(self, order_id: int) -> Order:
