@@ -51,6 +51,7 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, float]]:
 def rank(monkeypatch: pytest.MonkeyPatch, *symbols: str) -> None:
     buys = [make_buy(symbol) for symbol in symbols]
     monkeypatch.setattr(AlgoEngine, "rank_decisions", lambda self, decisions: buys)
+    monkeypatch.setattr(main, "load_stocks_config", lambda: {"markets": {}})
 
 
 def test_refused_order_fails_the_run_and_replaces_no_trades(

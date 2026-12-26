@@ -8,6 +8,8 @@ from typing import Any
 import pandas as pd
 import pytest
 import yfinance
+from t2d2_market_data.providers import yahoo as yahoo_provider
+from t2d2_market_data.providers.yahoo import OHLCVData, YahooFinanceProvider
 
 
 def test_fetch_includes_today(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -171,3 +173,56 @@ def test_empty_download_raises_without_writing_cache(
     with pytest.raises(ValueError, match="No data returned"):
         _provider(tmp_path).fetch("DELISTED", period_days=30)
     assert not list(tmp_path.rglob("*.csv"))
+
+
+# --- Several tickers ----------------------------------------------------------
+
+
+Flaky = tuple[YahooFinanceProvider, dict[str, int], list[str]]
+
+
+@pytest.fixture
+def flaky(monkeypatch: pytest.MonkeyPatch) -> Flaky:
+    """A provider whose tickers fail the given number of times, and the fetches it made."""
+    failures: dict[str, int] = {}
+    fetched: list[str] = []
+
+    def fetch(self: YahooFinanceProvider, ticker: str, period_days: int = 30) -> OHLCVData:
+        fetched.append(ticker)
+        if failures.get(ticker, 0) > 0:
+            failures[ticker] -= 1
+            raise ValueError(f"No data returned for {ticker}")
+        return OHLCVData(pd.DataFrame({"Close": [1.0]}), ticker)
+
+    monkeypatch.setattr(YahooFinanceProvider, "fetch", fetch)
+    monkeypatch.setattr(yahoo_provider, "RETRY_PAUSE_SECONDS", 0.0)
+    return YahooFinanceProvider(), failures, fetched
+
+
+async def test_failed_ticker_is_fetched_once_more(flaky: Flaky) -> None:
+    provider, failures, fetched = flaky
+    failures["AAA"] = 1
+
+    results = await provider.fetch_multiple([("AAA", "us"), ("BBB", "us")])
+
+    assert set(results) == {"AAA", "BBB"}
+    assert fetched == ["AAA", "BBB", "AAA"]  # after the others, and only the one that failed
+
+
+async def test_ticker_that_fails_twice_is_left_out(flaky: Flaky) -> None:
+    provider, failures, fetched = flaky
+    failures["AAA"] = 5
+
+    assert set(await provider.fetch_multiple([("AAA", "us"), ("BBB", "us")])) == {"BBB"}
+    assert fetched.count("AAA") == 2
+
+
+async def test_second_tries_stop_when_time_is_up(
+    flaky: Flaky, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider, failures, fetched = flaky
+    failures.update({"AAA": 1, "BBB": 1})
+    monkeypatch.setattr(yahoo_provider, "RETRY_BUDGET_SECONDS", 0.0)
+
+    assert await provider.fetch_multiple([("AAA", "us"), ("BBB", "us")]) == {}
+    assert fetched == ["AAA", "BBB"]
