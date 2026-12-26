@@ -15,8 +15,8 @@ from pathlib import Path
 
 import yaml
 from t2d2_client import Position, Trading212Client
-from t2d2_client.client import placement_may_have_reached
-from t2d2_client.models import TimeValidity
+from t2d2_client.client import Trading212Error, placement_may_have_reached
+from t2d2_client.models import Order, TimeValidity
 from t2d2_market_data.analysis import TrendSignal
 
 from .links import instrument_url
@@ -279,6 +279,7 @@ class AlgoEngine:
             strategy=cfg.mode,
             quantity=quantity,
             currency=signal.currency,
+            min_trade_gbp=cfg.min_trade_gbp,
             downtrend_score=self._downtrend_score(signal),
         )
 
@@ -407,7 +408,7 @@ class Placement:
     PLACED = "placed"  # Trading212 accepted it and returned its id
     RECOVERED = "recovered"  # the response was lost, but the order was found afterwards
     UNKNOWN = "unknown"  # the response was lost and no order was found: it may exist
-    FAILED = "failed"  # Trading212 refused it
+    FAILED = "failed"  # Trading212 refused it, or it was never sent
     DRY_RUN = "dry_run"
 
 
@@ -421,6 +422,9 @@ class TradeExecutor:
     async def execute(self, decision: TradeDecision) -> bool:
         """Place the decision's order, recording its client ref, time, outcome and order id.
 
+        An order refused for having too many decimals is sent once more, rounded down to what
+        the instrument accepts. Nothing else is sent again.
+
         Returns:
             True if the order was placed, or may have been (so the caller counts the cash as
             spent); False if Trading212 refused it.
@@ -431,48 +435,88 @@ class TradeExecutor:
             logger.info("[DRY RUN] Would execute: %s (ref %s)", decision, decision.client_ref)
             return True
 
-        t212_ticker = decision.t212_ticker or decision.ticker
-        sent_at = datetime.now(UTC)
-        decision.placed_at = sent_at.isoformat()
-
         try:
-            # Limit price is only set for decisions from limit-order strategies
-            if decision.limit_price is not None:
-                order = await self.client.place_limit_order(
-                    ticker=t212_ticker,
-                    quantity=decision.quantity,
-                    limit_price=decision.limit_price,
-                    time_validity=TimeValidity.GTC,
-                )
-            else:
-                order = await self.client.place_market_order(
-                    ticker=t212_ticker,
-                    quantity=decision.quantity,
-                )
+            order = await self._send(decision)
         except Exception as e:
-            if not placement_may_have_reached(e):
-                decision.placement = Placement.FAILED
-                logger.error(
-                    "Failed to execute %s (ref %s): %s", decision.ticker, decision.client_ref, e
-                )
-                return False
+            if not self._shrink(decision, e):
+                return await self._not_confirmed(decision, e)
             logger.warning(
-                "No answer placing %s (ref %s): %s; looking for the order",
-                decision.ticker, decision.client_ref, type(e).__name__,
+                "Quantity of %s (ref %s) had too many decimals; sending %s instead",
+                decision.ticker, decision.client_ref, decision.quantity,
             )
-            await self._recover(decision, t212_ticker, sent_at)
-            return True
+            try:
+                order = await self._send(decision)
+            except Exception as again:
+                return await self._not_confirmed(decision, again)
 
         decision.order_id = order.id
         decision.placement = Placement.PLACED
         logger.info("Executed: %s (order %s, ref %s)", decision, order.id, decision.client_ref)
         return True
 
-    async def _recover(self, decision: TradeDecision, t212_ticker: str, sent_at: datetime) -> None:
+    async def _send(self, decision: TradeDecision) -> Order:
+        """Send the decision's order once, recording when."""
+        ticker = decision.t212_ticker or decision.ticker
+        decision.placed_at = datetime.now(UTC).isoformat()
+        # Limit price is only set for decisions from limit-order strategies
+        if decision.limit_price is not None:
+            return await self.client.place_limit_order(
+                ticker=ticker,
+                quantity=decision.quantity,
+                limit_price=decision.limit_price,
+                time_validity=TimeValidity.GTC,
+            )
+        return await self.client.place_market_order(ticker=ticker, quantity=decision.quantity)
+
+    @staticmethod
+    def _shrink(decision: TradeDecision, error: Exception) -> bool:
+        """Round the quantity down to the decimals a refusal allows. False if it can't be resent.
+
+        The value is checked against the strategy's own minimum. ``min_trade_floor_gbp`` is what
+        small trades are raised to, so a trade of that size would always end up just below it.
+        """
+        decimals = error.quantity_decimals if isinstance(error, Trading212Error) else None
+        if decimals is None:
+            return False
+        quantity = _round_down(decision.quantity, decimals)
+        if quantity >= decision.quantity:
+            return False  # the quantity already fitted, so rounding isn't the answer
+        value = round(decision.trade_value_gbp * quantity / decision.quantity, 2)
+        if quantity <= 0 or value < decision.min_trade_gbp:
+            decision.failure = f"too small once rounded down to {decimals} decimals"
+            return False
+        # Whole shares go out as "12": in "12.0" the zero could count as a decimal
+        decision.quantity = quantity if decimals else int(quantity)
+        decision.trade_value_gbp = value
+        return True
+
+    async def _not_confirmed(self, decision: TradeDecision, error: Exception) -> bool:
+        """Record an order that wasn't confirmed. True if it may exist all the same."""
+        if not placement_may_have_reached(error):
+            decision.placement = Placement.FAILED
+            if decision.failure is None:
+                decision.failure = (
+                    f"Trading212 refused it ({error.reason})"
+                    if isinstance(error, Trading212Error)
+                    else f"it couldn't be sent ({type(error).__name__})"
+                )
+            logger.error(
+                "Failed to execute %s (ref %s): %s", decision.ticker, decision.client_ref, error
+            )
+            return False
+        logger.warning(
+            "No clear answer placing %s (ref %s): %s; looking for the order",
+            decision.ticker, decision.client_ref, type(error).__name__,
+        )
+        await self._recover(decision)
+        return True
+
+    async def _recover(self, decision: TradeDecision) -> None:
         """Look for an order whose placement response was lost, and record what was found."""
+        sent_at = datetime.fromisoformat(str(decision.placed_at))  # set by _send
         try:
             order_id = await self.client.find_order(
-                ticker=t212_ticker,
+                ticker=decision.t212_ticker or decision.ticker,
                 quantity=decision.quantity,
                 limit_price=decision.limit_price,
                 since=sent_at,

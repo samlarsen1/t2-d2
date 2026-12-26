@@ -810,3 +810,123 @@ async def test_lost_response_without_a_match_is_unknown(error: Exception) -> Non
     assert await TradeExecutor(client=client, dry_run=False).execute(decision)  # type: ignore[arg-type]
     assert decision.placement == Placement.UNKNOWN
     assert decision.order_id is None
+
+
+def _precision_refusal(decimals: object = 1) -> Trading212Error:
+    detail = {
+        "type": "/api-errors/quantity-precision-mismatch",
+        "title": "Error while placing the order",
+        "status": 400,
+        "detail": f"invalid quantity precision {decimals}",
+    }
+    return Trading212Error(400, str(detail), detail)
+
+
+class _Answers(_NoAnswer):
+    """Placing gives each of ``answers`` in turn: an error to raise, or None to accept."""
+
+    def __init__(self, *answers: Exception | None, found: int | None = None) -> None:
+        super().__init__(RuntimeError("unused"), found)
+        self.answers = list(answers)
+
+    def _order(self, kind: str, kwargs: dict[str, Any]) -> Order:
+        answer = self.answers.pop(0)
+        if answer is None:
+            return _FakeClient._order(self, kind, kwargs)
+        self.calls.append((kind, kwargs))
+        raise answer
+
+    @property
+    def quantities(self) -> list[float]:
+        return [kwargs["quantity"] for _, kwargs in self.calls]
+
+
+def _limit_buy(quantity: float = 123.4567, minimum: float = 50.0) -> TradeDecision:
+    decision = _buy(fx_rate=100.0, latest_price=81.0, order_type="limit")
+    decision.quantity, decision.trade_value_gbp = quantity, 100.0
+    decision.min_trade_gbp = minimum
+    return decision
+
+
+def test_decision_carries_its_strategy_minimum() -> None:
+    assert _buy(fx_rate=1.0, latest_price=100.0, min_trade_gbp=35.0).min_trade_gbp == 35.0
+
+
+@pytest.mark.parametrize(
+    ("decimals", "sent", "value"), [(1, 123.4, 99.95), (2, 123.45, 99.99), (0, 123, 99.63)]
+)
+async def test_precision_refusal_is_retried_once_rounded_down(
+    decimals: int, sent: float, value: float
+) -> None:
+    client = _Answers(_precision_refusal(decimals), None)
+    decision = _limit_buy()
+
+    assert await TradeExecutor(client=client).execute(decision)  # type: ignore[arg-type]
+    assert client.quantities == [123.4567, sent]
+    assert client.calls[0][1]["limit_price"] == client.calls[1][1]["limit_price"]
+    assert decision.placement == Placement.PLACED
+    assert decision.quantity == sent and decision.trade_value_gbp == value
+    assert decision.failure is None
+
+
+async def test_whole_share_quantity_is_sent_without_decimals() -> None:
+    client = _Answers(_precision_refusal(0), None)
+    await TradeExecutor(client=client).execute(_limit_buy())  # type: ignore[arg-type]
+    assert str(client.quantities[1]) == "123"
+
+
+async def test_second_precision_refusal_is_final() -> None:
+    client = _Answers(_precision_refusal(2), _precision_refusal(1))
+    decision = _limit_buy()
+
+    assert not await TradeExecutor(client=client).execute(decision)  # type: ignore[arg-type]
+    assert len(client.calls) == 2
+    assert decision.placement == Placement.FAILED
+    assert decision.failure == "Trading212 refused it (quantity precision mismatch)"
+
+
+@pytest.mark.parametrize(
+    ("quantity", "minimum", "decimals"),
+    [
+        pytest.param(1.9, 60.0, 0, id="below-strategy-minimum"),
+        pytest.param(0.9, 0.0, 0, id="rounds-to-nothing"),
+    ],
+)
+async def test_too_small_after_rounding_is_not_resent(
+    quantity: float, minimum: float, decimals: int
+) -> None:
+    client = _Answers(_precision_refusal(decimals))
+    decision = _limit_buy(quantity, minimum)
+
+    assert not await TradeExecutor(client=client).execute(decision)  # type: ignore[arg-type]
+    assert client.quantities == [quantity]
+    assert decision.placement == Placement.FAILED
+    assert decision.failure is not None and "too small" in decision.failure
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(_precision_refusal(4), id="not-fewer-decimals"),
+        pytest.param(_precision_refusal("unknown"), id="unclear"),
+        pytest.param(Trading212Error(400, "InsufficientFunds"), id="other-refusal"),
+        pytest.param(httpx.ConnectError("refused"), id="never-sent"),
+    ],
+)
+async def test_other_refusals_are_not_retried(error: Exception) -> None:
+    client = _Answers(error)
+    decision = _limit_buy()
+
+    assert not await TradeExecutor(client=client).execute(decision)  # type: ignore[arg-type]
+    assert len(client.calls) == 1
+    assert decision.placement == Placement.FAILED and decision.failure
+
+
+async def test_lost_answer_to_the_retry_is_looked_for_and_never_resent() -> None:
+    client = _Answers(_precision_refusal(1), httpx.ReadTimeout("slow"), found=4242)
+    decision = _limit_buy()
+
+    assert await TradeExecutor(client=client).execute(decision)  # type: ignore[arg-type]
+    assert client.quantities == [123.4567, 123.4]
+    assert decision.placement == Placement.RECOVERED and decision.order_id == 4242
+    assert client.lookups[0]["quantity"] == 123.4

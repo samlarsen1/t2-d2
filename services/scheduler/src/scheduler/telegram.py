@@ -1,6 +1,6 @@
 """Telegram notifications for executed trades, or a note when there are none.
 
-Also lists any expired orders a session cancels.
+Also lists orders that couldn't be placed and any expired orders a session cancels.
 
 Enabled when both ``TELEGRAM_BOT_TOKEN`` and ``TELEGRAM_CHAT_ID`` are set.
 A failed notification is logged and never stops the trading run.
@@ -61,6 +61,23 @@ def format_no_trades_message(session: str, dry_run: bool) -> str:
     """
     prefix = "[DRY RUN] " if dry_run else ""
     return f"{prefix}T2-D2: no trades today\nSession: {session}"
+
+
+def format_not_placed_message(decisions: list[TradeDecision], session: str) -> str:
+    """Build the Telegram message listing the buys a session tried but couldn't place.
+
+    Args:
+        decisions: The trades whose orders were refused or never sent.
+        session: Session that tried them.
+
+    Returns:
+        Message text with one line per order.
+    """
+    noun = "order" if len(decisions) == 1 else "orders"
+    lines = [f"⚠️ T2-D2: {len(decisions)} {noun} not placed"]
+    lines += [f"{d.ticker} (£{d.trade_value_gbp:.2f}): {d.failure}" for d in decisions]
+    lines.append(f"Session: {session}")
+    return "\n".join(lines)
 
 
 def format_cancelled_orders_message(orders: list[Order], session: str, dry_run: bool) -> str:
