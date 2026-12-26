@@ -3,7 +3,6 @@
 /packages/t2d2-client/ @samlarsen1
 /packages/t2d2-algo/ @samlarsen1
 /services/scheduler/ @samlarsen1
-/config/ @samlarsen1
 /deploy/ @samlarsen1
 
 # What guards those changes

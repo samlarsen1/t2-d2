@@ -26,7 +26,6 @@ T2-D2 is the buy side of the execution layer. It trades by the rules in your pri
 
 ```
 t2-d2/
-├── config/                  # Strategy, schedule and stocks used until T2_CONFIG_DIR is set
 ├── examples/                # made-up configuration, copied from t2-hq; never places an order
 ├── deploy/systemd/          # unit template + render.py, used by t2-hq's bin/t2-deploy
 ├── packages/
@@ -287,7 +286,7 @@ one up. T2-D2 uses the first of these:
 1. `T2_CONFIG_DIR`, such as `../t2-config`, starting at this app's own folder: `stocks.yaml`,
    `schedules.yaml`, and the `buy` section of `strategy.yaml`. If anything is missing or invalid, the run
    stops with exit code 2.
-2. This repository's `config/`, while it has one.
+2. A `config/` folder of your own in this checkout, if there is one. Git ignores it.
 3. The made-up files in [`examples/`](examples). **Real orders are refused on these**, and on a
    configuration whose stocks or rules are still the example's.
 
@@ -344,7 +343,7 @@ bin/t2-deploy status
 ```
 
 The units are rendered from the configured `schedules.yaml` by `deploy/systemd/render.py`, from
-the folder that `T2_CONFIG_DIR` names in the deploy's environment, or else from `config/`: one
+the folder that `T2_CONFIG_DIR` names in the deploy's environment: one
 `t2d2@.service` that runs a session, and one `t2d2-<session>.timer` per enabled session. A session
 missed while the machine was off or asleep is skipped rather than fired late. Deployed runs keep
 the price cache in `var/data`. Whether they place real orders is decided by `DRY_RUN` in the app's
