@@ -133,6 +133,7 @@ class TradeDecision:
     strategy: str | None = None  # Strategy mode that produced this decision
     quantity: float = 0.0  # Shares to buy, from trade_value_gbp converted via FX
     currency: str | None = None  # Quote currency of current/limit price
+    min_trade_gbp: float = 0.0  # The strategy's smallest trade, if the quantity has to shrink
     # Ranking key across modes, most negative first; None falls back to the daily/weekly blend
     downtrend_score: float | None = None
     # Trading212 order id, set once the order is placed (None in a dry run or before placing)
@@ -144,6 +145,7 @@ class TradeDecision:
     # What happened: placed, recovered (found after a lost response), unknown (may have been
     # placed; no id found), failed (refused), dry_run, or None if no order was attempted
     placement: str | None = None
+    failure: str | None = None  # Why no order was placed, in general terms
 
     def __str__(self) -> str:
         label = f"{self.ticker} [{self.strategy}]" if self.strategy else self.ticker

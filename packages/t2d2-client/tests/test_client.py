@@ -9,7 +9,7 @@ from decimal import Decimal
 import httpx
 import pytest
 from t2d2_client import Trading212Client
-from t2d2_client.client import Trading212Error
+from t2d2_client.client import Trading212Error, placement_may_have_reached
 from t2d2_client.models import TimeValidity
 from tenacity import wait_none
 
@@ -317,3 +317,64 @@ async def test_find_market_order_has_no_limit_price() -> None:
     async with make_client(_lookup([market], [])) as client:
         assert await client.find_order("AAPL_US_EQ", 0.5, None, SENT_AT) == 7
         assert await client.find_order("AAPL_US_EQ", 0.5, 190.5, SENT_AT) is None
+
+
+@pytest.mark.parametrize("body", ["", "OK", "{}"])
+async def test_unreadable_answer_to_a_placement_may_have_placed_it(body: str) -> None:
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, text=body)
+
+    async with make_client(handler) as client:
+        with pytest.raises(ValueError) as exc_info:
+            await client.place_limit_order("AAPL_US_EQ", 0.5, 190.5)
+
+    assert placement_may_have_reached(exc_info.value)
+    assert len(calls) == 1
+
+
+async def test_order_that_could_not_be_written_was_not_sent() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("nothing should be sent")
+
+    async with make_client(handler) as client:
+        with pytest.raises(ValueError) as exc_info:
+            await client.place_limit_order("AAPL_US_EQ", float("nan"), 190.5)
+
+    assert not placement_may_have_reached(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("body", "reason", "decimals"),
+    [
+        (
+            {"type": "/api-errors/quantity-precision-mismatch",
+             "detail": "invalid quantity precision 1"},
+            "quantity precision mismatch",
+            1,
+        ),
+        (
+            {"type": "/api-errors/quantity-precision-mismatch", "detail": "something new"},
+            "quantity precision mismatch",
+            None,
+        ),
+        (
+            {"type": "/api-errors/insufficient-funds", "detail": "invalid quantity precision 1"},
+            "insufficient funds",
+            None,
+        ),
+        ({"type": "Account 123: £5"}, "HTTP 400", None),
+        (["unexpected"], "HTTP 400", None),
+    ],
+)
+async def test_refusal_gives_a_general_reason_and_the_allowed_decimals(
+    body: object, reason: str, decimals: int | None
+) -> None:
+    async with make_client(lambda request: httpx.Response(400, json=body)) as client:
+        with pytest.raises(Trading212Error) as exc_info:
+            await client.place_limit_order("AAPL_US_EQ", 0.1234, 190.5)
+
+    assert exc_info.value.reason == reason
+    assert exc_info.value.quantity_decimals == decimals

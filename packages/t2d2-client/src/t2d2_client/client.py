@@ -7,13 +7,16 @@ Rate limits: 1 request/second for most endpoints.
 from __future__ import annotations
 
 import base64
+import json
 import logging
+import re
 from datetime import datetime, timedelta
 from decimal import Decimal
 from types import TracebackType
 from typing import Any
 
 import httpx
+from pydantic import ValidationError
 from tenacity import (
     retry,
     retry_if_exception_type,
@@ -36,10 +39,32 @@ logger = logging.getLogger(__name__)
 LIVE_BASE_URL = "https://live.trading212.com"
 DEMO_BASE_URL = "https://demo.trading212.com"
 
+_PRECISION_MISMATCH = "quantity-precision-mismatch"
+
+
 class Trading212Error(Exception):
-    def __init__(self, status_code: int, message: str) -> None:
+    """Trading212 answered with an error. ``detail`` is the decoded answer, if it was JSON."""
+
+    def __init__(self, status_code: int, message: str, detail: object = None) -> None:
         self.status_code = status_code
+        fields = detail if isinstance(detail, dict) else {}
+        kind = re.fullmatch(r"/api-errors/([a-z0-9-]{1,60})", str(fields.get("type")))
+        self._kind = kind[1] if kind else None
+        self._explanation = str(fields.get("detail"))
         super().__init__(f"Trading212 API error {status_code}: {message}")
+
+    @property
+    def reason(self) -> str:
+        """Why, in general terms: the kind of error, or else its status code."""
+        return self._kind.replace("-", " ") if self._kind else f"HTTP {self.status_code}"
+
+    @property
+    def quantity_decimals(self) -> int | None:
+        """The decimals the instrument accepts, if the quantity was refused for having more."""
+        if self._kind != _PRECISION_MISMATCH:
+            return None
+        found = re.fullmatch(r"invalid quantity precision (\d{1,2})", self._explanation)
+        return int(found[1]) if found else None
 
 
 class _RateLimitedError(Exception):
@@ -52,6 +77,11 @@ def placement_may_have_reached(error: Exception) -> bool:
         return False  # never connected, so nothing was sent
     if isinstance(error, httpx.TimeoutException | httpx.NetworkError | httpx.RemoteProtocolError):
         return True  # the request may have been sent before the answer was lost
+    if isinstance(
+        error,
+        json.JSONDecodeError | UnicodeDecodeError | ValidationError | httpx.DecodingError,
+    ):
+        return True  # it was accepted, but the answer can't be read
     if isinstance(error, Trading212Error):
         return error.status_code == 408 or error.status_code >= 500
     return False
@@ -139,7 +169,7 @@ class Trading212Client:
                 detail = response.json()
             except Exception:
                 detail = response.text
-            raise Trading212Error(response.status_code, str(detail))
+            raise Trading212Error(response.status_code, str(detail), detail)
         if not expect_body or response.status_code == 204:
             return None
         return response.json()

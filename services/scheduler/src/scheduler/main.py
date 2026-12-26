@@ -45,6 +45,7 @@ from scheduler.telegram import (
     format_cancelled_orders_message,
     format_daily_wrap_message,
     format_no_trades_message,
+    format_not_placed_message,
     format_trade_message,
 )
 
@@ -581,6 +582,7 @@ async def _trade(
 
         # Execute
         executor = TradeExecutor(client=client, dry_run=dry_run)
+        not_placed: list[TradeDecision] = []
 
         for decision in ranked:
             if not shared_engine.preserves_cash_reserve(decision, available_cash):
@@ -598,6 +600,9 @@ async def _trade(
                     f"{decision.ticker}: order may have been placed but Trading212 gave no "
                     f"answer and no matching order was found (ref {decision.client_ref})"
                 )
+            if not success:
+                not_placed.append(decision)
+                result.errors.append(f"{decision.ticker}: order not placed, {decision.failure}")
             if success:
                 result.executed_trades.append(decision)
                 available_cash -= decision.trade_value_gbp
@@ -622,7 +627,9 @@ async def _trade(
                 if notifier:
                     await notifier.send(format_trade_message(decision, session, dry_run))
 
-        if notifier and not result.executed_trades:
+        if notifier and not_placed:
+            await notifier.send(format_not_placed_message(not_placed, session))
+        elif notifier and not result.executed_trades:
             await notifier.send(format_no_trades_message(session, dry_run))
 
         log.info("run_complete", **{
