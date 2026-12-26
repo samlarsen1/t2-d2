@@ -9,11 +9,9 @@ from test_contract import only_report
 from test_order_expiry import FakeCycleClient, FakeNotifier, notifier  # noqa: F401 - fixture
 
 
-def configure(monkeypatch: pytest.MonkeyPatch, *symbols: str) -> None:
+def configure(notifier: FakeNotifier, monkeypatch: pytest.MonkeyPatch, *symbols: str) -> None:  # noqa: F811
     tickers = [{"symbol": s, "t212_ticker": f"{s}l_EQ", "strategy": "mild"} for s in symbols]
-    monkeypatch.setattr(
-        main, "load_stocks_config", lambda: {"markets": {"uk": {"tickers": tickers}}}
-    )
+    notifier.config.stocks = {"markets": {"uk": {"tickers": tickers}}}
     monkeypatch.setattr(FakeCycleClient, "pending_orders", [])
 
 
@@ -22,7 +20,7 @@ def test_stocks_without_prices_are_reported_and_the_run_is_still_ok(
     monkeypatch: pytest.MonkeyPatch,
     t2_contract_dirs: Path,
 ) -> None:
-    configure(monkeypatch, "AAA", "BBB")  # the fake provider has no prices
+    configure(notifier, monkeypatch, "AAA", "BBB")  # the fake provider has no prices
 
     assert main.main(["--session", "eu_morning", "--no-dry-run"]) == 0
 
@@ -40,7 +38,7 @@ def test_nothing_is_said_when_no_stock_is_left_out(
     monkeypatch: pytest.MonkeyPatch,
     t2_contract_dirs: Path,
 ) -> None:
-    configure(monkeypatch)
+    configure(notifier, monkeypatch)
 
     assert main.main(["--session", "eu_morning", "--no-dry-run"]) == 0
 

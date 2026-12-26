@@ -4,18 +4,20 @@ Run by t2-hq's bin/t2-deploy with the deployed app's Python:
 
     .venv/bin/python deploy/systemd/render.py OUT_DIR APP_DIR
 
-Timers come from ``config/schedules.yaml``, so a schedule change takes effect at the next deploy.
+The times come from the app itself (``t2d2 --show-schedule``), so the timers and
+the sessions they start always use the same configuration. A schedule change takes effect at the
+next deploy.
 """
 
 from __future__ import annotations
 
+import json
+import subprocess
 import sys
 from pathlib import Path
 
-import yaml
-
 TIMER = """\
-# Rendered by deploy/systemd/render.py from config/schedules.yaml; don't edit.
+# Rendered by deploy/systemd/render.py from schedules.yaml; don't edit.
 [Unit]
 Description=T2-D2 {session} session
 
@@ -31,20 +33,27 @@ WantedBy=timers.target
 """
 
 
+def app_schedule(app_dir: Path) -> dict[str, str]:
+    """Ask the app for its enabled sessions and their times."""
+    command = [sys.executable, "-m", "scheduler.main", "--show-schedule"]
+    done = subprocess.run(command, cwd=app_dir, capture_output=True, text=True, timeout=60)
+    if done.returncode != 0:
+        raise SystemExit(done.stderr.strip() or "t2d2 --show-schedule failed")
+    return {str(name): str(when) for name, when in json.loads(done.stdout).items()}
+
+
 def render(out_dir: Path, app_dir: Path) -> list[Path]:
     """Write the units into ``out_dir`` and return their paths."""
     here = Path(__file__).resolve().parent
+    schedule = app_schedule(app_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     service = (here / "t2d2@.service").read_text().replace("@APP_DIR@", str(app_dir))
     written = [out_dir / "t2d2@.service"]
     written[0].write_text(service)
 
-    schedules = yaml.safe_load((app_dir / "config" / "schedules.yaml").read_text())
-    for session, cfg in schedules["sessions"].items():
-        if not cfg.get("enabled", True):
-            continue
+    for session, when in schedule.items():
         timer = out_dir / f"t2d2-{session}.timer"
-        timer.write_text(TIMER.format(session=session, schedule=cfg["schedule"]))
+        timer.write_text(TIMER.format(session=session, schedule=when))
         written.append(timer)
     return written
 

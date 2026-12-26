@@ -5,7 +5,7 @@ trading session automatically with systemd timers. It works on any Debian-based 
 systemd; the examples assume a Raspberry Pi.
 
 **How it works:** one systemd *service* (`t2d2@.service`) runs a single session, and one *timer*
-per session starts it at the time set in [`config/schedules.yaml`](config/schedules.yaml). Times
+per session starts it at the time set in `schedules.yaml` in your [configuration](README.md#configuration). Times
 are in each market's local time zone (Europe/London, America/New_York), so runs follow
 daylight-saving changes automatically.
 
@@ -96,7 +96,7 @@ nano .env
 ```
 
 Fill in `T212_API_KEY` and `T212_API_SECRET`, choose `T212_BASE_URL` (live or demo). Each ticker's
-strategy is set in `config/stocks.yaml`, not `.env`. **Leave `DRY_RUN=true`** until you have checked a few days of runs (step 10).
+strategy is set in `stocks.yaml`, not `.env`; set `T2_CONFIG_DIR` to the folder that holds it. **Leave `DRY_RUN=true`** until you have checked a few days of runs (step 10).
 
 The scheduler finds `.env` in the repository root automatically.
 
@@ -140,11 +140,12 @@ EOF
 
 `TimeoutStartSec` stops a hung run (e.g. a network stall) from blocking the next one.
 
-Create one timer per session, reading the times from `config/schedules.yaml`:
+Create one timer per session, reading the times from your `schedules.yaml`:
 
 ```bash
 cd ~/t2-d2
-.venv/bin/python -c 'import yaml; [print(k, v["schedule"]) for k, v in yaml.safe_load(open("config/schedules.yaml"))["sessions"].items()]' |
+.venv/bin/t2d2 --show-schedule |
+.venv/bin/python -c 'import json, sys; [print(k, v) for k, v in json.load(sys.stdin).items()]' |
 while read -r session schedule; do
   sudo tee /etc/systemd/system/t2d2-$session.timer >/dev/null <<EOF
 [Unit]
@@ -177,7 +178,7 @@ for t in /etc/systemd/system/t2d2-*.timer; do sudo systemctl enable --now "$(bas
 systemctl list-timers 't2d2-*'
 ```
 
-You should see five timers with their next run time. To see when a schedule fires in UTC:
+You should see one timer per enabled session with their next run time. To see when a schedule fires in UTC:
 
 ```bash
 systemd-analyze calendar "Mon..Fri 10:00 America/New_York"
@@ -212,7 +213,7 @@ git pull
 uv sync --all-packages --no-dev
 ```
 
-If `config/schedules.yaml` added a session or changed a `schedule` time, re-run the timer step in
+If your `schedules.yaml` added a session or changed a `schedule` time, re-run the timer step in
 step 7, then:
 
 ```bash
@@ -222,12 +223,12 @@ sudo systemctl restart 't2d2-*.timer'
 
 ## Changing the schedule
 
-- **Change a time:** edit `schedule` in `config/schedules.yaml` (systemd
+- **Change a time:** edit `schedule` in `schedules.yaml` (systemd
   [OnCalendar](https://www.freedesktop.org/software/systemd/man/latest/systemd.time.html) format),
   then follow "Updating" above. Check the format first with `systemd-analyze calendar "<schedule>"`.
-- **Pause a session:** set `enabled: false` for it in `config/schedules.yaml`. It is read on every
+- **Pause a session:** set `enabled: false` for it in `schedules.yaml`. It is read on every
   run, so the session exits straight away without touching the timers.
-- **Add trading holidays:** add dates to `blackout_dates` in `config/schedules.yaml`.
+- **Add trading holidays:** add dates to `blackout_dates` in `schedules.yaml`, in quotes.
 
 ## Uninstalling
 

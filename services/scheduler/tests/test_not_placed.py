@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from config_for_tests import make_config, use
 from scheduler import main
 from scheduler.telegram import format_not_placed_message
 from t2d2_algo.engine import AlgoEngine
@@ -14,6 +15,7 @@ from t2d2_client.models import Order
 from test_contract import only_report
 from test_order_expiry import FakeCycleClient, FakeNotifier, notifier  # noqa: F401 - fixture
 
+SCHEDULES = {"sessions": {"eu_morning": {"markets": ["uk"], "enabled": True}}}
 REFUSED = {"type": "/api-errors/insufficient-funds", "detail": "Account 123 has £5"}
 PRECISION = {
     "type": "/api-errors/quantity-precision-mismatch",
@@ -51,7 +53,7 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, float]]:
 def rank(monkeypatch: pytest.MonkeyPatch, *symbols: str) -> None:
     buys = [make_buy(symbol) for symbol in symbols]
     monkeypatch.setattr(AlgoEngine, "rank_decisions", lambda self, decisions: buys)
-    monkeypatch.setattr(main, "load_stocks_config", lambda: {"markets": {}})
+    use(monkeypatch, make_config(schedules=SCHEDULES, stocks={"markets": {}}))
 
 
 def test_refused_order_fails_the_run_and_replaces_no_trades(

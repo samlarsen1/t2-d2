@@ -18,7 +18,7 @@ GitHub owner as this one.
 | `t2-3po` | advisory council; reviews theses, strategy and configuration; read-only |
 | `t2-hq` | hub: plan, architecture, and the orchestrator and Telegram interface |
 
-T2-D2 is the buy side of the execution layer. It trades by the rules in `config/`, with no LLM and no approval step in the order path. `t2-3po` reads `config/stocks.yaml` and `config/strategy.yaml` to suggest changes; a suggestion only takes effect as a reviewed change to those files. It runs on its own and doesn't need the other repos to be running.
+T2-D2 is the buy side of the execution layer. It trades by the rules in your private configuration (see [Configuration](#configuration)), with no LLM and no approval step in the order path. `t2-3po` reads them to suggest changes; a suggestion only takes effect as a reviewed change to those files. It runs on its own and doesn't need the other repos to be running.
 
 ---
 
@@ -26,7 +26,8 @@ T2-D2 is the buy side of the execution layer. It trades by the rules in `config/
 
 ```
 t2-d2/
-├── config/                  # Strategy, schedule, and stock configuration
+├── config/                  # Strategy, schedule and stocks used until T2_CONFIG_DIR is set
+├── examples/                # made-up configuration, copied from t2-hq; never places an order
 ├── deploy/systemd/          # unit template + render.py, used by t2-hq's bin/t2-deploy
 ├── packages/
 │   ├── t2d2-client/         # Trading212 REST API client
@@ -50,28 +51,28 @@ Each run:
 
 ### Strategy Modes
 
-Source of truth: `config/strategy.yaml`. The figures below are its current values.
+Each stock names one mode, and each mode's figures are the operator's own (see
+[Configuration](#configuration)):
 
-| Mode       | Min Dip | Max Position Increase | Max Cash Deployed per Run | Max Portfolio Weight |
-|------------|---------|----------------------|--------------------------|----------------------|
-| deep_value | long-term downtrend (see below) | 3% of position | 3% of available cash | 7.5% |
-| mild       | -3% daily and -4% weekly | 5% of position | 5% of available cash | 10% |
-| moderate   | -2% daily | 10% of position | 10% of available cash | 12.5% |
-| aggressive | -1% daily | 15% of position | 15% of available cash | 17.5% |
+| Mode | Buys on | Typical use |
+|---|---|---|
+| `deep_value` | a long-term downtrend, looked at once a week | major, sustained falls |
+| `mild` | a clear fall over both a day and a month | small, cautious buys |
+| `moderate` | a smaller daily fall | balanced |
+| `aggressive` | a small daily fall | more buys, and larger ones |
 
 `deep_value` ignores daily dips (its `trigger` is `long_term_downtrend`). It buys only when a stock is
-within 2% of its 52-week closing low, or has fallen at least 20% over the last quarter (~63 trading
-days) or 30% over the last half year (~126 trading days) and is still below its 50-day SMA. The RSI
-gate and the other risk limits still apply. Its tickers are evaluated only in the weekly
-`deep_value_midweek` session, Wednesdays at 15:15 London time while the EU and US markets are both
-open (`trade_weekday` / `trade_sessions` in `strategy.yaml`); if the UK or US market is closed that
-Wednesday, the week is skipped. These tickers fetch a year of prices, and a ticker
-listed for less than a year never counts as being at its 52-week low. When `max_trades_per_run`
-caps the buys, `deep_value` buys are ranked by their quarter or half-year fall (whichever is deeper),
-so a long slide isn't pushed out because the stock happens to be up that day.
+close to its 52-week closing low (`max_pct_above_52w_low`), or has fallen far enough over the last
+quarter or half year (`min_quarter_change_pct`, `min_half_year_change_pct`) and is still below its
+50-day SMA. The RSI gate and the other risk limits still apply. `trade_weekday` and `trade_sessions`
+limit it to one weekly session; if one of that session's markets is closed that day, the week is
+skipped. These tickers fetch a year of prices, and a ticker listed for less than a year never counts as
+being at its 52-week low. When `max_trades_per_run` caps the buys, `deep_value` buys are ranked by their
+quarter or half-year fall (whichever is deeper), so a long slide isn't pushed out because the stock
+happens to be up that day.
 
-**Rising 200-day SMA (all modes except `deep_value`).** No buy is placed unless the 200-day simple
-moving average of closes is strictly higher today than it was 20 trading days ago. It is checked after the dip or
+**Rising long-term SMA (all modes except `deep_value`).** No buy is placed unless a long simple
+moving average of closes, 200 days by default, is strictly higher today than it was 20 trading days ago. It is checked after the dip or
 downtrend trigger and before the RSI gate, and the skip reason reads `SMA200 not rising: …`. A ticker
 with fewer than 220 closes never passes (`SMA200 slope unknown: …`), so recent listings are not
 bought. Both periods are set by `trend_sma_days` / `trend_slope_days` under `analysis` in
@@ -83,16 +84,14 @@ the long slides it buys almost always have a falling 200-day SMA. Modes with the
 
 ## Schedules
 
-Times are in each market's local time zone, so they follow daylight-saving changes. Source of truth: `config/schedules.yaml`.
+Sessions are defined in `schedules.yaml`: a name, a time in the market's own time zone (so it follows
+daylight-saving changes), the markets it covers, and an `action`:
 
-| Session            | Runs (Mon–Fri)            | Purpose                          |
-|--------------------|---------------------------|----------------------------------|
-| `eu_morning`       | 08:30 Europe/London       | 30 min after London/Frankfurt open |
-| `eu_afternoon`     | 15:30 Europe/London       | 1 hour before London/Frankfurt close |
-| `us_morning`       | 10:00 America/New_York    | 30 min after NYSE/NASDAQ open    |
-| `us_afternoon`     | 15:00 America/New_York    | 1 hour before NYSE/NASDAQ close  |
-| `deep_value_midweek` | Wed only, 15:15 Europe/London | `deep_value` tickers only; ≥45 min after NYSE open, 75 min before London/Frankfurt close |
-| `daily_close_wrap` | 17:00 America/New_York    | End-of-day summary (after US close) |
+| `action` | What the session does |
+|---|---|
+| `trade` | decides, and places orders unless it is a dry run |
+| `analyse` | decides, and never places or cancels an order |
+| `report` | sends a portfolio summary only |
 
 ---
 
@@ -117,7 +116,13 @@ uv run t2d2 --session eu_morning --dry-run
 
 # Place real orders for this run only (overrides DRY_RUN=true in .env)
 uv run t2d2 --session eu_morning --no-dry-run
+
+# Show the enabled sessions and their times, and run nothing
+uv run t2d2 --show-schedule
 ```
+
+Session names come from your `schedules.yaml`. On the examples they are `uk_midday`, `us_midday` and
+`weekly_check`.
 
 `--dry-run` / `--no-dry-run` override `DRY_RUN` for a single run; with neither flag, `DRY_RUN`
 decides (default `true`).
@@ -275,10 +280,22 @@ A failed message is logged as `telegram_send_failed` and never stops the run. Le
 
 ## Configuration
 
-See `config/` for:
+The stocks, schedules and rules are your own, and live in a private folder that all the T2 apps share.
+The [guide in t2-hq](https://github.com/samlarsen1/t2-hq/blob/main/examples/README.md) explains how to set
+one up. T2-D2 uses the first of these:
+
+1. `T2_CONFIG_DIR`, such as `../t2-config`, starting at this app's own folder: `stocks.yaml`,
+   `schedules.yaml`, and the `buy` section of `strategy.yaml`. If anything is missing or invalid, the run
+   stops with exit code 2.
+2. This repository's `config/`, while it has one.
+3. The made-up files in [`examples/`](examples). **Real orders are refused on these**, and on a
+   configuration whose stocks or rules are still the example's.
+
+Each run report records the configuration's folder and Git commit under `result.config`.
+
 - `stocks.yaml` — ticker lists by market; every ticker must set `strategy` (`deep_value` / `mild` / `moderate` / `aggressive`)
 - `strategy.yaml` — mode definitions and global risk limits, including `min_trade_floor_gbp`, which raises any smaller percentage-based trade to that amount without touching `min_cash_reserve_gbp`, and `limit_order_expiry_days`, the age at which the bot cancels its own unfilled limit buy orders. Limit orders are placed as good-till-cancel because Trading212 has no expiry date option, so expiry happens at the next trading session after that age. Orders placed by hand are never cancelled, and a ticker with an open order isn't bought again until that order fills or is cancelled.
-- `schedules.yaml` — which sessions are active and which markets they cover; a session's optional `strategies` list limits it to tickers on those strategies (e.g. `deep_value_midweek` only runs `deep_value`)
+- `schedules.yaml` — which sessions are active and which markets they cover; a session's optional `strategies` list limits it to tickers on those strategies (e.g. a weekly session that only runs `deep_value`)
 
 ### Price cache
 
@@ -300,7 +317,7 @@ data/prices/
   downloaded. If those overlap closes no longer match Yahoo's (Yahoo re-adjusts past prices after a
   split or dividend), that ticker's cache is deleted and its full history downloaded again.
 - Every trading run deletes date folders older than the longest window any strategy fetches plus a
-  margin (397 days with the current config). Only folders named `YYYY-MM-DD` are ever deleted.
+  margin (about 13 months with the default lookbacks). Only folders named `YYYY-MM-DD` are ever deleted.
 - `data/` is gitignored. Set `T2D2_DATA_DIR` to keep it elsewhere (the cache goes in
   `$T2D2_DATA_DIR/prices`).
 
@@ -326,7 +343,8 @@ bin/t2-deploy deploy t2-d2           # deploy the newest tag
 bin/t2-deploy status
 ```
 
-The units are rendered from `config/schedules.yaml` by `deploy/systemd/render.py`: one
+The units are rendered from the configured `schedules.yaml` by `deploy/systemd/render.py`, which asks
+the app for its schedule (`t2d2 --show-schedule`) so that both use the same configuration: one
 `t2d2@.service` that runs a session, and one `t2d2-<session>.timer` per enabled session. A session
 missed while the machine was off or asleep is skipped rather than fired late. Deployed runs keep
 the price cache in `var/data`. Whether they place real orders is decided by `DRY_RUN` in the app's
@@ -341,7 +359,8 @@ sudo rm /etc/systemd/system/t2d2-*.timer /etc/systemd/system/t2d2@.service
 sudo systemctl daemon-reload
 ```
 
-The deploy never creates, reads or edits `.env`: write `$T2_APPS/t2-d2/.env` from `.env.example`
+The deploy never creates or edits `.env`. The app loads it, as on every run, when the deploy asks for its
+schedule; no value from it is shown. Write `$T2_APPS/t2-d2/.env` from `.env.example`
 first, or the deploy stops before enabling anything.
 
 ## Environment Variables
@@ -350,6 +369,7 @@ first, or the deploy stops before enabling anything.
 |---------------------------|----------------------------------------------|
 | `T212_API_KEY`            | Trading212 API key                           |
 | `T212_BASE_URL`           | `https://live.trading212.com` or demo URL    |
+| `T2_CONFIG_DIR`           | Private configuration folder, such as `../t2-config` (see [Configuration](#configuration)) |
 | `DRY_RUN`                 | `true` (default) simulates without placing orders; `false` places real orders. Overridden by `--dry-run` / `--no-dry-run` |
 | `TELEGRAM_BOT_TOKEN`      | Optional. Telegram bot token from @BotFather; with `TELEGRAM_CHAT_ID`, sends a message per executed trade (or "no trades today") and a daily wrap summary |
 | `T2D2_DATA_DIR`           | Optional. Folder for cached market data (default: `data/` in the repo); prices go in `prices/` inside it (see [Price cache](#price-cache)) |

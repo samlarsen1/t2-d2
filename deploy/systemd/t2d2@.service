@@ -1,5 +1,5 @@
 # Installed by t2-hq's bin/t2-deploy (through render.py), which replaces @APP_DIR@ with the
-# deployed app directory. %i is the session name from config/schedules.yaml.
+# deployed app directory. %i is the session name from schedules.yaml.
 [Unit]
 Description=T2-D2 trading session %i
 Wants=network-online.target
