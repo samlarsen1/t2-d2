@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import date, timedelta
 
 import numpy as np
@@ -52,6 +53,11 @@ CACHE_CLOSE_RTOL = 1e-3
 # A cache counts as covering the window if its first bar is this close to the window start
 # (the start can fall on a weekend or holiday run)
 CACHE_START_SLACK_DAYS = 7
+
+# Tickers that fail are fetched once more after a pause. No new second try starts once these
+# have taken this long, so that an outage can't hold a session up for long
+RETRY_PAUSE_SECONDS = 5.0
+RETRY_BUDGET_SECONDS = 60.0
 
 
 # Yahoo quotes some markets in a minor unit (e.g. LSE in pence as "GBp").
@@ -132,7 +138,6 @@ class YahooFinanceProvider:
         return f"{ticker}:{period_days}"
 
     def _is_cached(self, key: str) -> bool:
-        import time
         if key not in self._cache:
             return False
         ts, _ = self._cache[key]
@@ -220,7 +225,6 @@ class YahooFinanceProvider:
         if self._is_cached(key):
             return self._cache[key][1]
 
-        import time
         today = date.today()
         start = today - timedelta(days=period_days + 10)  # Buffer for weekends/holidays
         df = self._download_with_cache(yahoo_ticker, start, today)
@@ -289,15 +293,28 @@ class YahooFinanceProvider:
         tickers: list[tuple[str, str]],  # [(t212_ticker, market), ...]
         period_days: int = 30,
     ) -> dict[str, OHLCVData]:
-        """Fetch multiple tickers concurrently."""
-        tasks = {
-            t212: self.fetch_async(to_yahoo_ticker(t212, market), period_days)
-            for t212, market in tickers
-        }
+        """Fetch several tickers, trying those that fail once more.
+
+        Returns:
+            Prices by ticker. One that failed twice, or once with no time left, is missing.
+        """
         results: dict[str, OHLCVData] = {}
-        for t212, coro in tasks.items():
+
+        async def fetch(t212: str, market: str) -> bool:
             try:
-                results[t212] = await coro
+                results[t212] = await self.fetch_async(to_yahoo_ticker(t212, market), period_days)
             except Exception as e:
                 logger.warning("Failed to fetch data for %s: %s", t212, e)
+                return False
+            return True
+
+        failed = [ticker for ticker in tickers if not await fetch(*ticker)]
+        if failed:
+            deadline = time.monotonic() + RETRY_BUDGET_SECONDS
+            await asyncio.sleep(RETRY_PAUSE_SECONDS)
+            for ticker in failed:
+                if time.monotonic() >= deadline:
+                    logger.warning("No time left to fetch %s again", ticker[0])
+                    continue
+                await fetch(*ticker)
         return results

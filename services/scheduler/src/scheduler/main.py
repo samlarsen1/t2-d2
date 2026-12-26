@@ -47,6 +47,7 @@ from scheduler.telegram import (
     format_no_trades_message,
     format_not_placed_message,
     format_trade_message,
+    format_unpriced_message,
 )
 
 load_dotenv()
@@ -550,6 +551,7 @@ async def _trade(
         for symbol, t212_ticker, _market, strategy in tickers:
             if symbol not in signals:
                 log.warning("no_signal", ticker=symbol)
+                result.unpriced.append(symbol)
                 continue
 
             signal = signals[symbol]
@@ -631,6 +633,8 @@ async def _trade(
             await notifier.send(format_not_placed_message(not_placed, session))
         elif notifier and not result.executed_trades:
             await notifier.send(format_no_trades_message(session, dry_run))
+        if notifier and result.unpriced:
+            await notifier.send(format_unpriced_message(result.unpriced, session))
 
         log.info("run_complete", **{
             "session": session,
@@ -713,6 +717,7 @@ def result_data(result: RunResult) -> dict[str, Any]:
         "available_cash_gbp": round(result.available_cash_gbp, 2),
         "deployed_gbp": round(result.total_deployed_gbp, 2),
         "decisions": [_decision(d) for d in result.decisions],
+        "unpriced": result.unpriced,
         "trades": [_decision(d) for d in result.executed_trades],
     }
 
@@ -735,6 +740,8 @@ def run(args: argparse.Namespace, report: RunReport) -> Exit:
         f"{args.session}: {len(result.decisions)} decisions, {len(result.executed_trades)} "
         f"trades {mode}, £{result.total_deployed_gbp:.2f} deployed"
     )
+    if result.unpriced:
+        summary += f", {len(result.unpriced)} without usable prices"
     return report.finish(
         Exit.FAILED if result.errors else Exit.OK,
         summary,

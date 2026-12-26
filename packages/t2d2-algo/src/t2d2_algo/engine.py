@@ -48,6 +48,7 @@ class RunResult:
     executed_trades: list[TradeDecision] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     dry_run: bool = False
+    unpriced: list[str] = field(default_factory=list)  # Left out for want of usable prices
 
     @property
     def total_deployed_gbp(self) -> float:
@@ -61,6 +62,8 @@ class RunResult:
             f"Trades {'simulated' if self.dry_run else 'executed'}: {len(self.executed_trades)}",
             f"Capital deployed: £{self.total_deployed_gbp:.2f}",
         ]
+        if self.unpriced:
+            lines.append(f"No usable prices: {', '.join(self.unpriced)}")
         if self.executed_trades:
             lines.append("\nTrades:")
             for t in self.executed_trades:
