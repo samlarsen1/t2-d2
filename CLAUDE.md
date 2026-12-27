@@ -37,5 +37,8 @@ Sessions are named in `schedules.yaml` (`t2d2 --show-schedule` lists them). Dry-
 - **Never place a real order on example configuration.** `configuration.py` decides what is an example and `run_trading_cycle` refuses a real run on it; never weaken either. `examples/` and `t2config.py` are copies from t2-hq: change them there and run `bin/t2-config sync t2-d2`. Tests use the examples or values of their own, never `config/`.
 - Style: ruff (line length 100), full type hints passing `mypy --strict`, Google-style docstrings on public APIs, structured logging, specific exceptions — never swallow silently.
 - Tests: add for every feature/fix, colocated under each package's `tests/`. Mock all external APIs with realistic payloads, including error cases (timeouts, 5xx, rate limits).
+- **Only a new version is deployed.** A pull request that changes the code, its dependencies or anything
+  else that gets deployed raises the version in `services/scheduler/pyproject.toml` (and `uv.lock`). The `New version`
+  check enforces it: never skip or loosen it. `version.yml` is a copy; the original is in `t2-hq`.
 - Git: atomic commits, clear messages, no force-push to shared branches. Commit only on `feature/<name>`, `bug/<name>`, `task/<name>` or `hotfix/<name>` branches (lowercase-with-hyphens); never directly on `main`.
 - Keep changes scoped — no unrelated refactors alongside fixes.
