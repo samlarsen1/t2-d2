@@ -605,6 +605,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _version() -> str:
+    """The deployed release, which ``t2-deploy`` names, or else what the installed package says."""
+    if released := os.getenv("T2_VERSION"):
+        return released
     try:
         return version("t2d2-scheduler")
     except PackageNotFoundError:
