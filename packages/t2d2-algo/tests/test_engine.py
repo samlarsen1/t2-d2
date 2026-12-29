@@ -494,9 +494,33 @@ def test_floor_overrides_position_increase_limit() -> None:
     assert decision.trade_value_gbp == 100.0
 
 
-def test_floor_overrides_portfolio_weight_limit() -> None:
+def test_floor_never_overrides_portfolio_weight_limit() -> None:
     decision = evaluate_with_floor(available_cash=1000.0, max_portfolio_weight_pct=0.1)  # £50
-    assert decision.trade_value_gbp == 100.0
+    assert not decision.should_trade
+    assert "£50.00 below its 0.1% portfolio limit" in decision.reason
+
+
+@pytest.mark.parametrize("market_value", [5000.0, 10500.0], ids=["at the limit", "above it"])
+def test_skip_a_holding_at_its_portfolio_weight_limit(market_value: float) -> None:
+    position = SimpleNamespace(market_value=market_value)  # The limit is 10% of £50,000
+    decision = evaluate_with_floor(available_cash=5000.0, position=position)
+    assert not decision.should_trade
+    assert decision.trade_value_gbp == 0.0
+    assert "at or above its 10% limit" in decision.reason
+
+
+def test_buy_of_a_holding_stops_at_its_portfolio_weight_limit() -> None:
+    position = SimpleNamespace(market_value=4850.0)  # 5% of cash is £250, but only £150 of room
+    decision = evaluate_with_floor(available_cash=5000.0, position=position)
+    assert decision.should_trade
+    assert decision.trade_value_gbp == 150.0
+
+
+def test_skip_a_holding_with_less_room_than_the_smallest_trade() -> None:
+    position = SimpleNamespace(market_value=4950.0)  # £50 of room, and a £100 minimum
+    decision = evaluate_with_floor(available_cash=5000.0, position=position)
+    assert not decision.should_trade
+    assert "£50.00 below its 10% portfolio limit" in decision.reason
 
 
 def test_floor_skips_trade_that_would_use_cash_reserve() -> None:

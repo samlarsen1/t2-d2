@@ -229,6 +229,13 @@ class AlgoEngine:
                 f"(£{available_cash:.2f} ≤ reserve £{cfg.min_cash_reserve_gbp:.2f})"
             )
 
+        # 6. Portfolio weight — don't add to a stock that is already at its limit
+        position_value = float(position.market_value) if position is not None else 0.0
+        weight_limit = total_portfolio_value * (cfg.max_portfolio_weight_pct / 100)
+        weight_room = weight_limit - position_value
+        if weight_room <= 0:
+            return skip(f"Holding at or above its {cfg.max_portfolio_weight_pct:g}% limit")
+
         # --- Size the trade ---
 
         # Base: % of available cash
@@ -236,13 +243,10 @@ class AlgoEngine:
 
         # If we hold a position, also cap by max_position_increase_pct
         if position is not None:
-            position_value = float(position.market_value)
             max_from_position = position_value * (cfg.max_position_increase_pct / 100)
             trade_value = min(cash_budget, max_from_position)
         else:
-            # New position — use cash budget directly, but cap at max portfolio weight
-            max_from_weight = total_portfolio_value * (cfg.max_portfolio_weight_pct / 100)
-            trade_value = min(cash_budget, max_from_weight)
+            trade_value = cash_budget
 
         # Raise small percentage-based sizes to the fixed floor
         trade_value = max(trade_value, cfg.min_trade_floor_gbp)
@@ -252,6 +256,12 @@ class AlgoEngine:
 
         # Minimum trade size check
         min_trade = max(cfg.min_trade_gbp, cfg.min_trade_floor_gbp)
+        if weight_room < min_trade:
+            return skip(
+                f"Holding only £{weight_room:.2f} below its "
+                f"{cfg.max_portfolio_weight_pct:g}% portfolio limit"
+            )
+        trade_value = min(trade_value, weight_room)
         if trade_value < min_trade:
             return skip(f"Trade size £{trade_value:.2f} below minimum £{min_trade:.2f}")
 

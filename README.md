@@ -293,7 +293,7 @@ one up. T2-D2 uses the first of these:
 Each run report records the configuration's folder and Git commit under `result.config`.
 
 - `stocks.yaml` — ticker lists by market; every ticker must set `strategy` (`deep_value` / `mild` / `moderate` / `aggressive`)
-- `strategy.yaml` — mode definitions and global risk limits, including `min_trade_floor_gbp`, which raises any smaller percentage-based trade to that amount without touching `min_cash_reserve_gbp`, and `limit_order_expiry_days`, the age at which the bot cancels its own unfilled limit buy orders. Limit orders are placed as good-till-cancel because Trading212 has no expiry date option, so expiry happens at the next trading session after that age. Orders placed by hand are never cancelled, and a ticker with an open order isn't bought again until that order fills or is cancelled.
+- `strategy.yaml` — mode definitions and global risk limits, including `min_trade_floor_gbp`, which raises any smaller percentage-based trade to that amount without touching `min_cash_reserve_gbp` or taking a stock past its mode's `max_portfolio_weight_pct`, and `limit_order_expiry_days`, the age at which the bot cancels its own unfilled limit buy orders. Limit orders are placed as good-till-cancel because Trading212 has no expiry date option, so expiry happens at the next trading session after that age. Orders placed by hand are never cancelled, and a ticker with an open order isn't bought again until that order fills or is cancelled.
 - `schedules.yaml` — which sessions are active and which markets they cover; a session's optional `strategies` list limits it to tickers on those strategies (e.g. a weekly session that only runs `deep_value`)
 
 ### Price cache
