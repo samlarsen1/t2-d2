@@ -178,6 +178,7 @@ def test_empty_download_raises_without_writing_cache(
 # --- Several tickers ----------------------------------------------------------
 
 
+AAA_AND_BBB = [("AAA", "AAA_US_EQ", "us"), ("BBB", "BBB_US_EQ", "us")]
 Flaky = tuple[YahooFinanceProvider, dict[str, int], list[str]]
 
 
@@ -203,7 +204,7 @@ async def test_failed_ticker_is_fetched_once_more(flaky: Flaky) -> None:
     provider, failures, fetched = flaky
     failures["AAA"] = 1
 
-    results = await provider.fetch_multiple([("AAA", "us"), ("BBB", "us")])
+    results = await provider.fetch_multiple(AAA_AND_BBB)
 
     assert set(results) == {"AAA", "BBB"}
     assert fetched == ["AAA", "BBB", "AAA"]  # after the others, and only the one that failed
@@ -213,7 +214,7 @@ async def test_ticker_that_fails_twice_is_left_out(flaky: Flaky) -> None:
     provider, failures, fetched = flaky
     failures["AAA"] = 5
 
-    assert set(await provider.fetch_multiple([("AAA", "us"), ("BBB", "us")])) == {"BBB"}
+    assert set(await provider.fetch_multiple(AAA_AND_BBB)) == {"BBB"}
     assert fetched.count("AAA") == 2
 
 
@@ -224,5 +225,16 @@ async def test_second_tries_stop_when_time_is_up(
     failures.update({"AAA": 1, "BBB": 1})
     monkeypatch.setattr(yahoo_provider, "RETRY_BUDGET_SECONDS", 0.0)
 
-    assert await provider.fetch_multiple([("AAA", "us"), ("BBB", "us")]) == {}
+    assert await provider.fetch_multiple(AAA_AND_BBB) == {}
     assert fetched == ["AAA", "BBB"]
+
+
+async def test_prices_come_from_the_exchange_in_the_code_and_are_kept_by_symbol(
+    flaky: Flaky,
+) -> None:
+    provider, _, fetched = flaky
+
+    results = await provider.fetch_multiple([("MC", "MCp_EQ", "europe")])
+
+    assert set(results) == {"MC"}
+    assert fetched == ["MC.PA"]

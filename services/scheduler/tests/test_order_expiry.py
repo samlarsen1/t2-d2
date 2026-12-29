@@ -277,9 +277,10 @@ class _FixedDate(date):
 @pytest.mark.parametrize(
     ("session", "today", "expected_fetches"),
     [
-        ("weekly_check", date(2026, 11, 17), {380: [("NU", "uk")]}),  # Tuesday
+        ("weekly_check", date(2026, 11, 17), {380: [("NU", "NU_US_EQ", "uk")]}),  # Tuesday
         ("weekly_check", date(2026, 11, 19), {}),  # Thursday: nothing to evaluate
-        ("eu_morning", date(2026, 11, 18), {249: [("RIO", "uk")]}),  # deep_value not in session
+        # deep_value not in session
+        ("eu_morning", date(2026, 11, 18), {249: [("RIO", "RIOl_EQ", "uk")]}),
     ],
 )
 async def test_cycle_fetches_weekly_tickers_only_in_their_session(
@@ -287,12 +288,12 @@ async def test_cycle_fetches_weekly_tickers_only_in_their_session(
     monkeypatch: pytest.MonkeyPatch,
     session: str,
     today: date,
-    expected_fetches: dict[int, list[tuple[str, str]]],
+    expected_fetches: dict[int, list[tuple[str, str, str]]],
 ) -> None:
-    fetches: dict[int, list[tuple[str, str]]] = {}
+    fetches: dict[int, list[tuple[str, str, str]]] = {}
 
     async def record_fetch(
-        self: FakeProvider, tickers: list[tuple[str, str]], period_days: int
+        self: FakeProvider, tickers: list[tuple[str, str, str]], period_days: int
     ) -> dict[str, Any]:
         fetches[period_days] = tickers
         return {}
