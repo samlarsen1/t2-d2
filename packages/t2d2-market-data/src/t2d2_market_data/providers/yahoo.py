@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from datetime import date, timedelta
 
@@ -19,30 +20,28 @@ from ..cache import OHLCV_COLUMNS, PriceCache
 
 logger = logging.getLogger(__name__)
 
-# Trading212 ticker → Yahoo Finance ticker suffix mapping by market
+# How a Trading212 code names its exchange, just before "_EQ" → Yahoo Finance suffix
+EXCHANGE_SUFFIX: dict[str, str] = {
+    "_US": "",
+    "l": ".L",  # London
+    "d": ".DE",  # Xetra
+    "p": ".PA",  # Euronext Paris
+    "a": ".AS",  # Euronext Amsterdam
+    "e": ".MC",  # Madrid
+    "m": ".MI",  # Milan
+    "s": ".SW",  # SIX Swiss
+    "_CA": ".TO",  # Toronto
+    "_AT": ".VI",  # Vienna
+    "_BE": ".BR",  # Euronext Brussels
+    "_PT": ".LS",  # Euronext Lisbon
+}
+_T212_EXCHANGE = re.compile(r"(?P<exchange>_[A-Z]{2}|[a-z])_EQ$")
+
+# For a code that doesn't name a known exchange: the suffix by market in stocks.yaml
 MARKET_SUFFIX: dict[str, str] = {
     "uk": ".L",
-    "europe": ".DE",  # Default European to Xetra; override per-ticker as needed
+    "europe": ".DE",
     "us": "",
-}
-
-# Per-ticker Yahoo Finance symbol overrides (Trading212 code → Yahoo code)
-TICKER_OVERRIDES: dict[str, str] = {
-    "BRK_B": "BRK-B",
-    "SHEL": "SHEL.L",
-    "BATS": "BATS.L",
-    "LLOY": "LLOY.L",
-    "AZN": "AZN.L",
-    "HSBA": "HSBA.L",
-    "VOD": "VOD.L",
-    "NG.": "NG.L",     # National Grid — avoid double-dot from suffix append
-    "MC": "MC.PA",     # LVMH is on Euronext Paris
-    "SIE": "SIE.DE",
-    "SAP": "SAP.DE",
-    "ASML": "ASML.AS",  # Euronext Amsterdam
-    "ADYEN": "ADYEN.AS",  # Euronext Amsterdam
-    "ALV": "ALV.DE",
-    "VWRP": "VWRP.L",
 }
 
 # Incremental fetches re-download this many of the latest cached bars and compare them
@@ -80,11 +79,23 @@ def split_minor_unit(currency: str) -> tuple[str, int]:
     return MINOR_CURRENCY_UNITS.get(currency, (currency, 1))
 
 
-def to_yahoo_ticker(t212_ticker: str, market: str = "us") -> str:
-    if t212_ticker in TICKER_OVERRIDES:
-        return TICKER_OVERRIDES[t212_ticker]
-    suffix = MARKET_SUFFIX.get(market, "")
-    return f"{t212_ticker}{suffix}"
+def to_yahoo_ticker(symbol: str, t212_ticker: str, market: str) -> str:
+    """Name a stock the way Yahoo Finance does, on the exchange where Trading212 trades it.
+
+    Args:
+        symbol: The stock's symbol in stocks.yaml, e.g. ``"MC"``. Used rather than the one in the
+            code, which can be out of date (Rocket Lab is ``"VACQ_US_EQ"``).
+        t212_ticker: Trading212 instrument code, e.g. ``"MCp_EQ"``: the ``p`` is for Paris.
+        market: Market in stocks.yaml, used if the code doesn't name a known exchange.
+
+    Returns:
+        The Yahoo ticker, e.g. ``"MC.PA"``.
+    """
+    match = _T212_EXCHANGE.search(t212_ticker)
+    suffix = EXCHANGE_SUFFIX.get(match["exchange"]) if match else None
+    if suffix is None:
+        suffix = MARKET_SUFFIX.get(market, "")
+    return symbol.rstrip(".").replace("_", "-") + suffix
 
 
 class OHLCVData:
@@ -290,21 +301,22 @@ class YahooFinanceProvider:
 
     async def fetch_multiple(
         self,
-        tickers: list[tuple[str, str]],  # [(t212_ticker, market), ...]
+        tickers: list[tuple[str, str, str]],  # [(symbol, t212_ticker, market), ...]
         period_days: int = 30,
     ) -> dict[str, OHLCVData]:
         """Fetch several tickers, trying those that fail once more.
 
         Returns:
-            Prices by ticker. One that failed twice, or once with no time left, is missing.
+            Prices by symbol. One that failed twice, or once with no time left, is missing.
         """
         results: dict[str, OHLCVData] = {}
 
-        async def fetch(t212: str, market: str) -> bool:
+        async def fetch(symbol: str, t212_ticker: str, market: str) -> bool:
             try:
-                results[t212] = await self.fetch_async(to_yahoo_ticker(t212, market), period_days)
+                yahoo_ticker = to_yahoo_ticker(symbol, t212_ticker, market)
+                results[symbol] = await self.fetch_async(yahoo_ticker, period_days)
             except Exception as e:
-                logger.warning("Failed to fetch data for %s: %s", t212, e)
+                logger.warning("Failed to fetch data for %s: %s", symbol, e)
                 return False
             return True
 

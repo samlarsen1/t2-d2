@@ -450,10 +450,10 @@ async def _trade(
 
         # Long-term strategies need a year of prices, the rest enough for the trend SMA
         # slope; fetch each history length separately
-        by_period: dict[int, list[tuple[str, str]]] = {}
-        for symbol, _t212, market, strategy in tickers:
+        by_period: dict[int, list[tuple[str, str, str]]] = {}
+        for symbol, t212_ticker, market, strategy in tickers:
             period = history_days(strategy_configs[strategy])
-            by_period.setdefault(period, []).append((symbol, market))
+            by_period.setdefault(period, []).append((symbol, t212_ticker, market))
         analyser = TrendAnalyser(
             quarter_days=shared_config.quarter_lookback_days,
             half_year_days=shared_config.half_year_lookback_days,
@@ -462,8 +462,8 @@ async def _trade(
             trend_slope_days=shared_config.trend_slope_days,
         )
         signals = {}
-        for period, yahoo_tickers in by_period.items():
-            ohlcv_data = await provider.fetch_multiple(yahoo_tickers, period_days=period)
+        for period, period_tickers in by_period.items():
+            ohlcv_data = await provider.fetch_multiple(period_tickers, period_days=period)
             signals.update(analyser.analyse_many(ohlcv_data))
         quote_currencies = {sig.currency for sig in signals.values() if sig.currency}
         fx_rates = await provider.fetch_fx_rates_async(quote_currencies, summary.currency)
