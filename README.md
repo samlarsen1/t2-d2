@@ -383,3 +383,7 @@ first, or the deploy stops before enabling anything.
 ## Disclaimer
 
 This software is for personal educational use. Automated trading carries significant financial risk. Past performance of any strategy does not guarantee future results. Always understand and accept the risks before deploying with real money.
+
+## License
+
+[MIT](LICENSE)
