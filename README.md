@@ -1,5 +1,7 @@
 # T2-D2 — Robotic Trading Engine for Trading212 ISAs
 
+<p align="center"><img src="docs/images/t2-d2.jpg" width="320" alt="t2-d2: a robot cube; its screen shows a rising arrow and the word BID"></p>
+
 > "Beep boop. Buy the dip." — T2-D2
 
 A fully automated, schedule-driven DCA (Dollar Cost Averaging) trading bot for Trading212 ISAs, run locally from the command line. Monitors configured stock tickers across UK, US, and European markets — identifying downtrends and incrementally increasing positions within configurable risk thresholds.
